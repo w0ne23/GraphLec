@@ -34,7 +34,7 @@ import logging
 import time
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from dataclasses import dataclass
 from PIL import Image
 
@@ -83,6 +83,15 @@ class Config:
     gemini_model: str = GEMINI_GENERATIVE_MODEL
     max_retries: int = 3
     retry_delay: float = 5.0
+    # 출력 토큰 상한. 첫 상한은 일반 슬라이드가 충분히 들어가는 수준으로 두고,
+    # 잘리면 원인에 따라 재시도한다 (T1Extractor._call_model 참고).
+    #   - 반복 출력으로 잘림 → 상한을 올리지 않고 간략 모드로 재시도 (반복이 길어지며 낭비되는 것 방지)
+    #   - 내용이 많아서 잘림 → ceiling까지 올려 재시도 → 그래도 잘리면 간략 모드
+    # (gpt-4.1-mini 최대 32,768 / gemini-2.5-flash 최대 65,536, Gemini는 thinking 토큰 포함)
+    openai_max_tokens: int = int(os.getenv("GRAPHLEC_SLIDE_TEXTUALIZER_OPENAI_MAX_TOKENS", "8192"))
+    openai_max_tokens_ceiling: int = int(os.getenv("GRAPHLEC_SLIDE_TEXTUALIZER_OPENAI_MAX_TOKENS_CEILING", "32768"))
+    gemini_max_tokens: int = int(os.getenv("GRAPHLEC_SLIDE_TEXTUALIZER_GEMINI_MAX_TOKENS", "32768"))
+    gemini_max_tokens_ceiling: int = int(os.getenv("GRAPHLEC_SLIDE_TEXTUALIZER_GEMINI_MAX_TOKENS_CEILING", "65536"))
 
     def __post_init__(self):
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -152,8 +161,7 @@ T1_EXTRACTION_PROMPT = """
           "type": "arrow" | "box" | "icon" | "icon_group" | "line" | "layer" | "callout" | "label" | "text_block" | "table_cell" | "axis" | "marker" | "other",
           "label": "요소에 보이는 텍스트/이름",
           "role": "요소가 시각자료 안에서 맡는 역할",
-          "meaning": "요소가 전달하는 의미",
-          "bbox": {"x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0}
+          "meaning": "요소가 전달하는 의미"
         }
       ],
       "visual_relations": [
@@ -253,8 +261,7 @@ T1_EXTRACTION_PROMPT_WITH_ANNOT = """
           "type": "arrow" | "box" | "icon" | "icon_group" | "line" | "layer" | "callout" | "label" | "text_block" | "table_cell" | "axis" | "marker" | "other",
           "label": "요소에 보이는 텍스트/이름",
           "role": "요소가 시각자료 안에서 맡는 역할",
-          "meaning": "요소가 전달하는 의미",
-          "bbox": {"x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0}
+          "meaning": "요소가 전달하는 의미"
         }
       ],
       "visual_relations": [
@@ -328,6 +335,20 @@ T1_EXTRACTION_PROMPT_WITH_ANNOT = """
   - 강조 요소가 없으면 빈 배열 []
   - bbox: 정규화 좌표 (0.0~1.0, 좌상단 기준) {"x": float, "y": float, "w": float, "h": float}
   - color: 텍스트 색상이 강조 이유일 때만 기재 (예: "red", "orange"), 아니면 null
+"""
+
+
+# 출력이 토큰 상한에서 잘렸을 때 재시도용으로 이미지 뒤에 덧붙이는 간략 모드 지시.
+# 핵심 내용(raw_text, structure)은 유지하고 부가 정보만 줄인다.
+# (프롬프트 본문 뒤에 따로 붙여서, 본문 prefix에 대한 프롬프트 캐시가 그대로 적용되게 한다)
+T1_COMPACT_SUFFIX = """
+
+[간략 모드] 이전 응답이 너무 길어 잘렸다. 위 형식을 유지하되 아래처럼 줄여서 출력할 것:
+- raw_text와 structure는 위 규칙 그대로 빠짐없이 작성 (줄이지 말 것)
+- visual_elements는 질문 대상이 될 핵심 요소만 남길 것
+- 같은 항목을 반복해서 출력하지 말 것
+- visual_relations는 화살표/선으로 명시된 관계만 남길 것
+- layout은 생략 (빈 객체 {})
 """
 
 
@@ -645,23 +666,31 @@ class T1Extractor:
         b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
         return f"data:image/jpeg;base64,{b64}"
 
-    def _call_openai(self, image: Image.Image, base_image: Image.Image = None) -> str:
+    def _build_openai_content(
+        self, prompt: str, image: Image.Image, base_image: Image.Image = None, suffix: str = ""
+    ) -> list:
+        # 고정된 프롬프트 본문을 맨 앞에 둬야 요청 간 prefix가 같아져 프롬프트 캐시가 적용된다.
+        content = [{"type": "text", "text": prompt}]
         if base_image is not None:
-            prompt = T1_EXTRACTION_PROMPT_WITH_ANNOT
-            content = [
+            content += [
                 {"type": "text", "text": "Image 1 (BASE):"},
                 {"type": "image_url", "image_url": {"url": self._image_to_data_url(base_image), "detail": "high"}},
                 {"type": "text", "text": "Image 2 (LAST_ANNOT):"},
                 {"type": "image_url", "image_url": {"url": self._image_to_data_url(image), "detail": "high"}},
-                {"type": "text", "text": prompt},
             ]
         else:
-            prompt = T1_EXTRACTION_PROMPT
-            content = [
-                {"type": "text", "text": prompt},
-                {"type": "image_url", "image_url": {"url": self._image_to_data_url(image), "detail": "high"}},
-            ]
+            content.append(
+                {"type": "image_url", "image_url": {"url": self._image_to_data_url(image), "detail": "high"}}
+            )
+        if suffix:
+            content.append({"type": "text", "text": suffix})
+        return content
 
+    def _request_openai(
+        self, prompt: str, image: Image.Image, base_image: Image.Image, max_tokens: int, suffix: str = ""
+    ) -> Tuple[str, bool]:
+        """OpenAI 호출 (예외 시 재시도). (응답 텍스트, 토큰 상한으로 잘렸는지) 반환."""
+        content = self._build_openai_content(prompt, image, base_image, suffix)
         last_exc = None
         for attempt in range(self.config.max_retries):
             try:
@@ -669,7 +698,7 @@ class T1Extractor:
                     model=self.config.model,
                     messages=[{"role": "user", "content": content}],
                     response_format={"type": "json_object"},
-                    max_completion_tokens=4096,
+                    max_completion_tokens=max_tokens,
                     temperature=0,
                 )
                 try:
@@ -681,11 +710,13 @@ class T1Extractor:
                         model=self.config.model,
                         response=response,
                         image_count=2 if base_image is not None else 1,
-                        prompt_chars=len(prompt),
+                        prompt_chars=len(prompt) + len(suffix),
                     )
                 except Exception:
                     pass
-                return (response.choices[0].message.content or "").strip()
+                choice = response.choices[0]
+                truncated = getattr(choice, "finish_reason", None) == "length"
+                return (choice.message.content or "").strip(), truncated
             except Exception as e:
                 last_exc = e
                 logger.warning(
@@ -695,6 +726,143 @@ class T1Extractor:
                 if attempt < self.config.max_retries - 1:
                     time.sleep(self.config.retry_delay * (attempt + 1))
         raise last_exc
+
+    @staticmethod
+    def _gemini_truncated(response: Any) -> bool:
+        try:
+            reason = response.candidates[0].finish_reason
+        except (AttributeError, IndexError, TypeError):
+            return False
+        name = getattr(reason, "name", None) or str(reason or "")
+        return name.upper().endswith("MAX_TOKENS")
+
+    def _request_gemini(
+        self, prompt: str, image: Image.Image, base_image: Image.Image, max_tokens: int, suffix: str = ""
+    ) -> Tuple[str, bool]:
+        """Gemini 호출 (예외 시 재시도). (응답 텍스트, 토큰 상한으로 잘렸는지) 반환.
+
+        Gemini 2.5의 thinking 토큰도 max_output_tokens 한도에 포함된다.
+        고정된 프롬프트 본문을 맨 앞에 둬서 implicit 프롬프트 캐시가 적용되게 한다.
+        """
+        if base_image is not None:
+            contents = [
+                prompt,
+                "Image 1 (BASE):", base_image,
+                "Image 2 (LAST_ANNOT):", image,
+            ]
+        else:
+            contents = [prompt, image]
+        if suffix:
+            contents.append(suffix)
+
+        last_exc = None
+        for attempt in range(self.config.max_retries):
+            try:
+                response = self.client.models.generate_content(
+                    model=self.config.gemini_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        max_output_tokens=max_tokens,
+                    )
+                )
+                try:
+                    from .cost_report import record_model_call
+
+                    record_model_call(
+                        stage="stage2a_slide_textualizer",
+                        provider="google",
+                        model=self.config.gemini_model,
+                        response=response,
+                        image_count=2 if base_image is not None else 1,
+                        prompt_chars=len(prompt) + len(suffix),
+                    )
+                except Exception:
+                    pass
+                return (response.text or "").strip(), self._gemini_truncated(response)
+            except Exception as e:
+                last_exc = e
+                logger.warning(
+                    f"  ⚠ Gemini call failed "
+                    f"(attempt {attempt+1}/{self.config.max_retries}): {e}"
+                )
+                if attempt < self.config.max_retries - 1:
+                    time.sleep(self.config.retry_delay * (attempt + 1))
+        raise last_exc
+
+    def _token_limits(self) -> Tuple[int, int]:
+        if self.provider == "openai":
+            first = self.config.openai_max_tokens
+            ceiling = self.config.openai_max_tokens_ceiling
+        else:
+            first = self.config.gemini_max_tokens
+            ceiling = self.config.gemini_max_tokens_ceiling
+        return first, max(first, ceiling)
+
+    @staticmethod
+    def _looks_repetitive(text: str, tail_chars: int = 6000, probe_len: int = 60, min_repeats: int = 3) -> bool:
+        """잘린 응답이 같은 내용을 반복하다 끊긴 것인지 추정.
+
+        응답 끝부분에서 조각 하나를 떼어, 끝부분 안에 min_repeats번 이상 나오면 반복으로 본다.
+        맨 끝은 항목 중간에서 잘렸을 수 있어 조금 앞에서 조각을 뗀다.
+        """
+        tail = (text or "")[-tail_chars:]
+        if len(tail) < probe_len * (min_repeats + 2):
+            return False
+        probe = tail[-(probe_len * 3):-(probe_len * 2)]
+        if not probe.strip():
+            return False
+        return tail.count(probe) >= min_repeats
+
+    def _call_model(
+        self, image: Image.Image, base_image: Image.Image = None, slide_label: str = ""
+    ) -> Tuple[str, bool]:
+        """잘림 감지 + 원인별 재시도 포함 Vision 호출. (응답 텍스트, 최종적으로도 잘렸는지) 반환.
+
+        base_image가 주어지면 annot 있는 슬라이드 — 2장 프롬프트 사용:
+          Image 1 (BASE)      → slide_emphasis 추출
+          Image 2 (LAST_ANNOT)→ t1 텍스트 추출
+        base_image가 없으면 단일 이미지 프롬프트 사용.
+
+        응답이 토큰 상한에서 잘리면 (finish_reason):
+          - 반복 출력으로 잘림 → 같은 상한으로 간략 모드 재시도
+            (상한을 올려봐야 반복만 길어져 비용이 낭비되므로)
+          - 내용이 많아서 잘림 → 상한을 ceiling까지 올려 재시도 → 그래도 잘리면 간략 모드
+        그래도 잘리면 마지막 응답을 반환하고 경고를 남긴다 (json_repair로 복구 시도됨).
+        """
+        prompt = T1_EXTRACTION_PROMPT_WITH_ANNOT if base_image is not None else T1_EXTRACTION_PROMPT
+        request = self._request_openai if self.provider == "openai" else self._request_gemini
+        first, ceiling = self._token_limits()
+
+        max_tokens, mode = first, "normal"
+        while True:
+            suffix = T1_COMPACT_SUFFIX if mode == "compact" else ""
+            text, truncated = request(prompt, image, base_image, max_tokens, suffix)
+            if not truncated:
+                if (max_tokens, mode) != (first, "normal"):
+                    logger.info(
+                        f"  ↻ {slide_label} 잘림 재시도 성공 (mode={mode}, max_tokens={max_tokens})"
+                    )
+                return text, False
+
+            if mode == "compact":
+                break
+            if self._looks_repetitive(text):
+                reason, mode = "반복 출력", "compact"
+            elif max_tokens < ceiling:
+                reason, max_tokens = "내용 과다", ceiling
+            else:
+                reason, mode = "내용 과다", "compact"
+            logger.warning(
+                f"  ⚠ {slide_label} 출력이 토큰 상한에서 잘림 ({reason}) "
+                f"→ 재시도 (mode={mode}, max_tokens={max_tokens})"
+            )
+
+        logger.warning(
+            f"  ⚠ {slide_label} 간략 모드에서도 출력이 잘림 — 뒤쪽 필드가 누락됐을 수 있음 "
+            f"(t1_output_truncated=True로 표시)"
+        )
+        return text, True
 
     @staticmethod
     def _filter_emphasis(emphasis_list: List[Dict]) -> List[Dict]:
@@ -765,16 +933,11 @@ class T1Extractor:
             if not isinstance(item, dict):
                 continue
 
-            bbox = item.get("bbox")
-            if not isinstance(bbox, dict):
-                bbox = None
-
             entry = {
                 "type": str(item.get("type") or "other").strip().lower(),
                 "label": str(item.get("label") or item.get("text") or item.get("name") or "").strip(),
                 "role": str(item.get("role") or "").strip(),
                 "meaning": str(item.get("meaning") or item.get("description") or "").strip(),
-                "bbox": bbox,
             }
             if any(entry.get(k) for k in ("label", "role", "meaning")):
                 normalized.append(entry)
@@ -917,60 +1080,6 @@ class T1Extractor:
             )
         return normalized
 
-    def _call_gemini(self, image: Image.Image, base_image: Image.Image = None) -> str:
-        """재시도 로직 포함 Gemini Vision 호출.
-
-        base_image가 주어지면 annot 있는 슬라이드 — 2장 프롬프트 사용:
-          Image 1 (BASE)      → slide_emphasis 추출
-          Image 2 (LAST_ANNOT)→ t1 텍스트 추출
-        base_image가 없으면 단일 이미지 프롬프트 사용.
-        """
-        if self.provider == "openai":
-            return self._call_openai(image, base_image=base_image)
-
-        if base_image is not None:
-            contents = [
-                "Image 1 (BASE):", base_image,
-                "Image 2 (LAST_ANNOT):", image,
-                T1_EXTRACTION_PROMPT_WITH_ANNOT,
-            ]
-        else:
-            contents = [T1_EXTRACTION_PROMPT, image]
-
-        last_exc = None
-        for attempt in range(self.config.max_retries):
-            try:
-                response = self.client.models.generate_content(
-                    model=self.config.gemini_model,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json"
-                    )
-                )
-                try:
-                    from .cost_report import record_model_call
-
-                    record_model_call(
-                        stage="stage2a_slide_textualizer",
-                        provider="google",
-                        model=self.config.gemini_model,
-                        response=response,
-                        image_count=2 if base_image is not None else 1,
-                        prompt_chars=len(T1_EXTRACTION_PROMPT_WITH_ANNOT if base_image is not None else T1_EXTRACTION_PROMPT),
-                    )
-                except Exception:
-                    pass
-                return response.text
-            except Exception as e:
-                last_exc = e
-                logger.warning(
-                    f"  ⚠ Gemini call failed "
-                    f"(attempt {attempt+1}/{self.config.max_retries}): {e}"
-                )
-                if attempt < self.config.max_retries - 1:
-                    time.sleep(self.config.retry_delay * (attempt + 1))
-        raise last_exc
-
     def extract(self, slide: Dict) -> Dict:
         """단일 슬라이드에서 t1, t1_structure, slide_emphasis 추출"""
         slide.setdefault("title", f"Slide {slide['slide_number']}")
@@ -991,7 +1100,13 @@ class T1Extractor:
         base_image = slide.get("base_image") if text_image_has_annot else None
 
         try:
-            raw_text = self._call_gemini(slide["image"], base_image=base_image)
+            raw_text, truncated = self._call_model(
+                slide["image"],
+                base_image=base_image,
+                slide_label=f"slide {slide['slide_number']}",
+            )
+            if truncated:
+                slide["t1_output_truncated"] = True
 
             # 코드펜스 제거
             if "```json" in raw_text:
@@ -1062,6 +1177,8 @@ class T1Extractor:
                 slide["slide_type"] = cached["slide_type"]
                 slide["visual_assets"] = list(cached.get("visual_assets", []))
                 slide["slide_emphasis"] = list(cached["slide_emphasis"])
+                if cached.get("t1_output_truncated"):
+                    slide["t1_output_truncated"] = True
                 logger.info(
                     f"  [{i+1}/{len(slides)}] Scene {slide['scene_number']} "
                     f"(slide {cache_key}, cached from scene {cached['representative_scene_number']})"
@@ -1076,6 +1193,7 @@ class T1Extractor:
                 "slide_type": slide.get("slide_type", "text"),
                 "visual_assets": list(slide.get("visual_assets", [])),
                 "slide_emphasis": list(slide.get("slide_emphasis", [])),
+                "t1_output_truncated": bool(slide.get("t1_output_truncated")),
                 "representative_scene_number": slide.get("representative_scene_number", slide.get("scene_number")),
             }
             logger.info(
