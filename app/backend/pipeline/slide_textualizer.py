@@ -156,18 +156,30 @@ T1_EXTRACTION_PROMPT = """
       "title": "시각자료 제목/캡션 (없으면 빈 문자열)",
       "description": "이 시각자료 하나가 전달하는 내용",
       "raw_text": "시각자료 내부의 셀/레이블/캡션 텍스트",
+      "table": {"headers": ["열 이름"], "rows": [["셀 값"]]},
+      "chart": {"x_axis": "x축", "y_axis": "y축", "unit": "단위", "series": [{"name": "계열 이름", "values": ["x값: y값"], "trend": "추세"}]},
+      "color_legend": [{"color": "red", "meaning": "이 색이 나타내는 의미"}],
       "visual_elements": [
         {
+          "id": "e1",
+          "parent_id": "이 요소를 감싸는 상위 요소의 id",
+          "order": 1,
           "type": "arrow" | "box" | "icon" | "icon_group" | "line" | "layer" | "callout" | "label" | "text_block" | "table_cell" | "axis" | "marker" | "other",
-          "label": "요소에 보이는 텍스트/이름",
+          "shape": "rectangle" | "rounded_rectangle" | "circle" | "ellipse" | "diamond" | "triangle" | "cylinder" | "cloud" | "other",
+          "label": "요소에 보이는 텍스트/이름 (아이콘/그림이면 무엇을 그린 것인지)",
           "role": "요소가 시각자료 안에서 맡는 역할",
-          "meaning": "요소가 전달하는 의미"
+          "meaning": "요소가 전달하는 의미",
+          "fill_color": "red",
+          "border_color": "black",
+          "text_color": "white",
+          "line_style": "solid" | "dashed" | "dotted" | "thick" | "double",
+          "color_meaning": "이 요소의 색이 나타내는 의미"
         }
       ],
       "visual_relations": [
         {
-          "source": "관계 시작 요소",
-          "target": "관계 대상 요소",
+          "source": "관계 시작 요소의 id",
+          "target": "관계 대상 요소의 id",
           "relation": "관계 의미",
           "visual_cue": "arrow" | "line" | "position" | "containment" | "color" | "alignment" | "other",
           "direction": "bidirectional" | "source_to_target" | "target_to_source" | "none",
@@ -205,6 +217,28 @@ visual_assets 추출 규칙:
 - visual_elements는 화살표, 박스, 아이콘, 레이어, 말풍선, 라벨, 선, 축 등 질문 대상이 될 수 있는 시각 요소를 분리
 - visual_relations는 화살표/선/위치/포함 관계가 무엇을 연결하고 무엇을 의미하는지 분리
 - layout은 상단/중앙/하단/좌/우 등 공간 배치가 의미를 갖는 경우에만 작성
+- table: asset_type이 "table"이면 반드시 작성
+  - headers는 머리글 행의 열 이름, rows는 각 행의 셀 값을 headers 순서대로 나열
+  - 행 이름(첫 열)도 셀로 포함하고, 병합된 셀은 해당하는 각 행에 같은 값을 반복해서 채울 것
+  - 머리글이 없으면 headers는 빈 배열 []
+- chart: asset_type이 "chart"일 때만 작성. 축 이름, 단위, 계열별 값(읽을 수 있는 만큼)과 추세
+- visual_elements 작성 규칙:
+  - id는 요소마다 고유하게 "e1", "e2", ... 로 부여
+  - parent_id: 다른 요소(상자/레이어/그룹) 안에 포함된 요소면 그 상위 요소의 id
+  - order: 순서/단계/진행이 있는 요소면 1부터 순서 번호
+  - shape: 모양이 의미를 갖거나 요소 구분에 필요할 때 (예: 판단=diamond, 저장소=cylinder)
+  - 아이콘/그림 요소는 label에 무엇을 그린 것인지 적을 것 (예: "서버 아이콘", "사람 아이콘")
+- 색 규칙:
+  - 색 이름은 다음 중에서만 고를 것: red, orange, yellow, green, blue, navy, purple, pink, brown, gray, black, white
+  - 도형/선/글자에 기본값(검정 글자, 흰 배경, 무색)이 아닌 색이 쓰였으면 fill_color/border_color/text_color에 기재
+  - 색이 그룹/상태/단계/대비/중요도 등을 구분하는 데 쓰였으면 각 요소의 color_meaning에 그 의미를 적고,
+    같은 색이 여러 요소에 같은 의미로 쓰였으면 color_legend에도 정리할 것
+  - 범례가 그려져 있으면 그대로 color_legend에 옮길 것
+  - 순수 장식용 색이면 color_meaning은 생략
+- line_style: 점선/굵은 선 등 선 모양이 실선과 구분되는 의미를 가질 때 기재하고 그 의미는 meaning에 적을 것
+- visual_relations의 source/target에는 visual_elements의 id를 쓸 것
+- 해당 사항이 없는 필드(table, chart, color_legend, parent_id, order, shape, 색, line_style, color_meaning)는
+  빈 값으로 채우지 말고 필드 자체를 생략할 것
 
 손글씨/필기 처리:
 - 슬라이드 위에 교수가 직접 쓴 손글씨, 밑줄, 동그라미, 화살표 등 필기는 모두 무시
@@ -256,18 +290,30 @@ T1_EXTRACTION_PROMPT_WITH_ANNOT = """
       "title": "시각자료 제목/캡션 (없으면 빈 문자열)",
       "description": "이 시각자료 하나가 전달하는 내용",
       "raw_text": "시각자료 내부의 셀/레이블/캡션 텍스트",
+      "table": {"headers": ["열 이름"], "rows": [["셀 값"]]},
+      "chart": {"x_axis": "x축", "y_axis": "y축", "unit": "단위", "series": [{"name": "계열 이름", "values": ["x값: y값"], "trend": "추세"}]},
+      "color_legend": [{"color": "red", "meaning": "이 색이 나타내는 의미"}],
       "visual_elements": [
         {
+          "id": "e1",
+          "parent_id": "이 요소를 감싸는 상위 요소의 id",
+          "order": 1,
           "type": "arrow" | "box" | "icon" | "icon_group" | "line" | "layer" | "callout" | "label" | "text_block" | "table_cell" | "axis" | "marker" | "other",
-          "label": "요소에 보이는 텍스트/이름",
+          "shape": "rectangle" | "rounded_rectangle" | "circle" | "ellipse" | "diamond" | "triangle" | "cylinder" | "cloud" | "other",
+          "label": "요소에 보이는 텍스트/이름 (아이콘/그림이면 무엇을 그린 것인지)",
           "role": "요소가 시각자료 안에서 맡는 역할",
-          "meaning": "요소가 전달하는 의미"
+          "meaning": "요소가 전달하는 의미",
+          "fill_color": "red",
+          "border_color": "black",
+          "text_color": "white",
+          "line_style": "solid" | "dashed" | "dotted" | "thick" | "double",
+          "color_meaning": "이 요소의 색이 나타내는 의미"
         }
       ],
       "visual_relations": [
         {
-          "source": "관계 시작 요소",
-          "target": "관계 대상 요소",
+          "source": "관계 시작 요소의 id",
+          "target": "관계 대상 요소의 id",
           "relation": "관계 의미",
           "visual_cue": "arrow" | "line" | "position" | "containment" | "color" | "alignment" | "other",
           "direction": "bidirectional" | "source_to_target" | "target_to_source" | "none",
@@ -308,6 +354,29 @@ T1_EXTRACTION_PROMPT_WITH_ANNOT = """
   - visual_elements는 화살표, 박스, 아이콘, 레이어, 말풍선, 라벨, 선, 축 등 질문 대상이 될 수 있는 시각 요소를 분리할 것.
   - visual_relations는 화살표/선/위치/포함 관계가 무엇을 연결하고 무엇을 의미하는지 분리할 것.
   - layout은 상단/중앙/하단/좌/우 등 공간 배치가 의미를 갖는 경우에만 작성할 것.
+  - 색/선 스타일은 슬라이드 원래 디자인의 것만 기재하고, 교수 필기의 색(빨간 펜 등)은 포함하지 말 것.
+  - table: asset_type이 "table"이면 반드시 작성
+    - headers는 머리글 행의 열 이름, rows는 각 행의 셀 값을 headers 순서대로 나열
+    - 행 이름(첫 열)도 셀로 포함하고, 병합된 셀은 해당하는 각 행에 같은 값을 반복해서 채울 것
+    - 머리글이 없으면 headers는 빈 배열 []
+  - chart: asset_type이 "chart"일 때만 작성. 축 이름, 단위, 계열별 값(읽을 수 있는 만큼)과 추세
+  - visual_elements 작성 규칙:
+    - id는 요소마다 고유하게 "e1", "e2", ... 로 부여
+    - parent_id: 다른 요소(상자/레이어/그룹) 안에 포함된 요소면 그 상위 요소의 id
+    - order: 순서/단계/진행이 있는 요소면 1부터 순서 번호
+    - shape: 모양이 의미를 갖거나 요소 구분에 필요할 때 (예: 판단=diamond, 저장소=cylinder)
+    - 아이콘/그림 요소는 label에 무엇을 그린 것인지 적을 것 (예: "서버 아이콘", "사람 아이콘")
+  - 색 규칙:
+    - 색 이름은 다음 중에서만 고를 것: red, orange, yellow, green, blue, navy, purple, pink, brown, gray, black, white
+    - 도형/선/글자에 기본값(검정 글자, 흰 배경, 무색)이 아닌 색이 쓰였으면 fill_color/border_color/text_color에 기재
+    - 색이 그룹/상태/단계/대비/중요도 등을 구분하는 데 쓰였으면 각 요소의 color_meaning에 그 의미를 적고,
+      같은 색이 여러 요소에 같은 의미로 쓰였으면 color_legend에도 정리할 것
+    - 범례가 그려져 있으면 그대로 color_legend에 옮길 것
+    - 순수 장식용 색이면 color_meaning은 생략
+  - line_style: 점선/굵은 선 등 선 모양이 실선과 구분되는 의미를 가질 때 기재하고 그 의미는 meaning에 적을 것
+  - visual_relations의 source/target에는 visual_elements의 id를 쓸 것
+  - 해당 사항이 없는 필드(table, chart, color_legend, parent_id, order, shape, 색, line_style, color_meaning)는
+    빈 값으로 채우지 말고 필드 자체를 생략할 것
 
 [slide_emphasis]
   - 반드시 Image 1 (BASE) 만을 기준으로 판단할 것.
@@ -346,6 +415,8 @@ T1_COMPACT_SUFFIX = """
 [간략 모드] 이전 응답이 너무 길어 잘렸다. 위 형식을 유지하되 아래처럼 줄여서 출력할 것:
 - raw_text와 structure는 위 규칙 그대로 빠짐없이 작성 (줄이지 말 것)
 - visual_elements는 질문 대상이 될 핵심 요소만 남길 것
+- shape/line_style/색 필드는 의미를 전달하는 경우(color_meaning이 있는 경우)에만 남길 것
+- table/chart는 생략하지 말 것
 - 같은 항목을 반복해서 출력하지 말 것
 - visual_relations는 화살표/선으로 명시된 관계만 남길 것
 - layout은 생략 (빈 객체 {})
@@ -921,26 +992,86 @@ class T1Extractor:
 
         return filtered
 
+    # ------------------------------------------------------------------ #
+    #  visual_assets 정규화 + 검색용 텍스트 생성                             #
+    #  모델에게는 구조화 필드만 받고, 이후 단계가 쓰는 텍스트(raw_text,        #
+    #  visual_elements_text 등)는 여기서 정해진 형식으로 만든다.             #
+    # ------------------------------------------------------------------ #
+
+    _COLOR_LABELS = {
+        "red": "빨강", "orange": "주황", "yellow": "노랑", "green": "초록", "blue": "파랑",
+        "navy": "남색", "purple": "보라", "pink": "분홍", "brown": "갈색", "gray": "회색",
+        "black": "검정", "white": "흰색",
+    }
+    _ELEMENT_OPTIONAL_STR_FIELDS = (
+        "parent_id", "shape", "fill_color", "border_color", "text_color", "line_style", "color_meaning",
+    )
+
+    @staticmethod
+    def _clean_str(value: Any) -> str:
+        if value is None or isinstance(value, (dict, list)):
+            return ""
+        return str(value).strip()
+
+    @classmethod
+    def _color_text(cls, color: str) -> str:
+        """'red' → '빨강(red)'. 목록 밖의 값은 그대로 둔다."""
+        key = color.strip().lower()
+        label = cls._COLOR_LABELS.get(key)
+        return f"{label}({key})" if label else color
+
     @classmethod
     def _normalize_visual_elements(cls, elements: Any) -> List[Dict]:
         if not isinstance(elements, list):
             return []
 
         normalized: List[Dict] = []
+        used_ids: set = set()
         for item in elements:
             if isinstance(item, str):
                 item = {"label": item}
             if not isinstance(item, dict):
                 continue
 
-            entry = {
-                "type": str(item.get("type") or "other").strip().lower(),
-                "label": str(item.get("label") or item.get("text") or item.get("name") or "").strip(),
-                "role": str(item.get("role") or "").strip(),
-                "meaning": str(item.get("meaning") or item.get("description") or "").strip(),
+            entry: Dict[str, Any] = {
+                "type": cls._clean_str(item.get("type") or "other").lower(),
+                "label": cls._clean_str(item.get("label") or item.get("text") or item.get("name")),
+                "role": cls._clean_str(item.get("role")),
+                "meaning": cls._clean_str(item.get("meaning") or item.get("description")),
             }
-            if any(entry.get(k) for k in ("label", "role", "meaning")):
-                normalized.append(entry)
+            if not any(entry.get(k) for k in ("label", "role", "meaning")):
+                continue
+
+            # id: 관계/포함 관계 참조용. 없거나 중복이면 순번으로 부여
+            elem_id = cls._clean_str(item.get("id"))
+            if not elem_id or elem_id in used_ids:
+                elem_id = f"e{len(normalized) + 1}"
+                while elem_id in used_ids:
+                    elem_id += "_"
+            used_ids.add(elem_id)
+            entry = {"id": elem_id, **entry}
+
+            for key in cls._ELEMENT_OPTIONAL_STR_FIELDS:
+                value = cls._clean_str(item.get(key))
+                if key in ("shape", "fill_color", "border_color", "text_color", "line_style"):
+                    value = value.lower()
+                if value:
+                    entry[key] = value
+
+            order = item.get("order")
+            try:
+                if order is not None and str(order).strip() != "":
+                    entry["order"] = int(float(order))
+            except (TypeError, ValueError):
+                pass
+
+            normalized.append(entry)
+
+        # 존재하지 않는 요소를 가리키는 parent_id는 버림
+        valid_ids = {e["id"] for e in normalized}
+        for e in normalized:
+            if e.get("parent_id") and (e["parent_id"] not in valid_ids or e["parent_id"] == e["id"]):
+                e.pop("parent_id")
         return normalized
 
     @classmethod
@@ -956,12 +1087,12 @@ class T1Extractor:
                 continue
 
             entry = {
-                "source": str(item.get("source") or item.get("from") or "").strip(),
-                "target": str(item.get("target") or item.get("to") or "").strip(),
-                "relation": str(item.get("relation") or item.get("type") or "").strip(),
-                "visual_cue": str(item.get("visual_cue") or item.get("cue") or "").strip().lower(),
-                "direction": str(item.get("direction") or "").strip().lower(),
-                "meaning": str(item.get("meaning") or item.get("description") or "").strip(),
+                "source": cls._clean_str(item.get("source") or item.get("from")),
+                "target": cls._clean_str(item.get("target") or item.get("to")),
+                "relation": cls._clean_str(item.get("relation") or item.get("type")),
+                "visual_cue": cls._clean_str(item.get("visual_cue") or item.get("cue")).lower(),
+                "direction": cls._clean_str(item.get("direction")).lower(),
+                "meaning": cls._clean_str(item.get("meaning") or item.get("description")),
             }
             if any(entry.values()):
                 normalized.append(entry)
@@ -986,29 +1117,157 @@ class T1Extractor:
                     normalized[key_s] = value_s
         return normalized
 
+    @classmethod
+    def _normalize_table(cls, table: Any) -> Optional[Dict]:
+        """{"headers": [...], "rows": [[...], ...]} 형태로 정규화. 내용이 없으면 None."""
+        if not isinstance(table, dict):
+            return None
+        headers = table.get("headers") or table.get("columns") or []
+        headers = [cls._clean_str(h) for h in headers] if isinstance(headers, list) else []
+        rows_in = table.get("rows") or []
+        rows: List[List[str]] = []
+        if isinstance(rows_in, list):
+            for row in rows_in:
+                if isinstance(row, dict):  # {"열 이름": 값} 형태로 온 경우
+                    if not headers:
+                        headers = [cls._clean_str(k) for k in row.keys()]
+                    cells = [cls._clean_str(row.get(h)) for h in headers]
+                elif isinstance(row, list):
+                    cells = [cls._clean_str(c) for c in row]
+                else:
+                    continue
+                if any(cells):
+                    rows.append(cells)
+        if not rows and not any(headers):
+            return None
+        return {"headers": headers, "rows": rows}
+
     @staticmethod
-    def _visual_elements_text(elements: List[Dict]) -> str:
+    def _table_text(table: Optional[Dict]) -> str:
+        """행마다 한 줄, '열 이름: 값 | 열 이름: 값' 형식 (첫 열이 보통 행 이름)."""
+        if not table:
+            return ""
+        headers = table.get("headers") or []
         lines = []
-        for el in elements:
+        if any(headers):
+            lines.append("[표 열] " + " | ".join(h for h in headers))
+        for row in table.get("rows") or []:
+            parts = []
+            for i, cell in enumerate(row):
+                if not cell:
+                    continue
+                header = headers[i] if i < len(headers) else ""
+                parts.append(f"{header}: {cell}" if header else cell)
+            if parts:
+                lines.append(" | ".join(parts))
+        return "\n".join(lines)
+
+    @classmethod
+    def _normalize_chart(cls, chart: Any) -> Optional[Dict]:
+        if not isinstance(chart, dict):
+            return None
+        out: Dict[str, Any] = {}
+        for key in ("x_axis", "y_axis", "unit"):
+            value = cls._clean_str(chart.get(key))
+            if value:
+                out[key] = value
+        series = []
+        for s in chart.get("series") or []:
+            if not isinstance(s, dict):
+                continue
+            values = s.get("values") or []
+            values = [cls._clean_str(v) for v in values if cls._clean_str(v)] if isinstance(values, list) else []
+            item = {
+                "name": cls._clean_str(s.get("name")),
+                "values": values,
+                "trend": cls._clean_str(s.get("trend")),
+            }
+            if item["name"] or item["values"] or item["trend"]:
+                series.append(item)
+        if series:
+            out["series"] = series
+        return out or None
+
+    @staticmethod
+    def _chart_text(chart: Optional[Dict]) -> str:
+        if not chart:
+            return ""
+        lines = []
+        axes = [
+            f"x축: {chart['x_axis']}" if chart.get("x_axis") else "",
+            f"y축: {chart['y_axis']}" if chart.get("y_axis") else "",
+            f"단위: {chart['unit']}" if chart.get("unit") else "",
+        ]
+        axes_line = " | ".join(a for a in axes if a)
+        if axes_line:
+            lines.append(f"[차트] {axes_line}")
+        for s in chart.get("series") or []:
+            parts = [f"계열: {s['name']}" if s.get("name") else "계열"]
+            if s.get("values"):
+                parts.append("값: " + ", ".join(s["values"]))
+            if s.get("trend"):
+                parts.append(f"추세: {s['trend']}")
+            lines.append(" | ".join(parts))
+        return "\n".join(lines)
+
+    @classmethod
+    def _normalize_color_legend(cls, legend: Any) -> List[Dict]:
+        if not isinstance(legend, list):
+            return []
+        out = []
+        for item in legend:
+            if not isinstance(item, dict):
+                continue
+            color = cls._clean_str(item.get("color")).lower()
+            meaning = cls._clean_str(item.get("meaning"))
+            if color and meaning:
+                out.append({"color": color, "meaning": meaning})
+        return out
+
+    @classmethod
+    def _visual_elements_text(cls, elements: List[Dict], color_legend: List[Dict] = None) -> str:
+        label_by_id = {e["id"]: (e.get("label") or e["id"]) for e in elements if e.get("id")}
+        lines = []
+        for el in sorted(elements, key=lambda e: (e.get("order") is None, e.get("order") or 0)):
             parts = [
-                str(el.get("type") or "").strip(),
-                str(el.get("label") or "").strip(),
-                str(el.get("role") or "").strip(),
-                str(el.get("meaning") or "").strip(),
+                f"[{el['order']}]" if el.get("order") is not None else "",
+                el.get("type") or "",
+                el.get("label") or "",
+                el.get("role") or "",
+                el.get("meaning") or "",
             ]
-            line = " | ".join(part for part in parts if part)
+            if el.get("shape"):
+                parts.append(f"모양: {el['shape']}")
+            colors = [
+                f"{name} {cls._color_text(el[key])}"
+                for key, name in (("fill_color", "채움"), ("border_color", "테두리"), ("text_color", "글자"))
+                if el.get(key)
+            ]
+            if colors:
+                parts.append("색: " + ", ".join(colors))
+            if el.get("line_style"):
+                parts.append(f"선: {el['line_style']}")
+            if el.get("color_meaning"):
+                parts.append(f"색 의미: {el['color_meaning']}")
+            if el.get("parent_id"):
+                parts.append(f"상위: {label_by_id.get(el['parent_id'], el['parent_id'])}")
+            line = " | ".join(str(p).strip() for p in parts if str(p).strip())
             if line:
                 lines.append(line)
+        if color_legend:
+            lines.append(
+                "색 범례: " + "; ".join(f"{cls._color_text(c['color'])} = {c['meaning']}" for c in color_legend)
+            )
         return "\n".join(lines)
 
     @staticmethod
-    def _visual_relations_text(relations: List[Dict]) -> str:
+    def _visual_relations_text(relations: List[Dict], label_by_id: Dict[str, str] = None) -> str:
+        label_by_id = label_by_id or {}
         lines = []
         for rel in relations:
-            endpoints = " -> ".join(
-                part for part in [str(rel.get("source") or "").strip(), str(rel.get("target") or "").strip()]
-                if part
-            )
+            source = label_by_id.get(rel.get("source") or "", rel.get("source") or "")
+            target = label_by_id.get(rel.get("target") or "", rel.get("target") or "")
+            endpoints = " -> ".join(p for p in [str(source).strip(), str(target).strip()] if p)
             parts = [
                 endpoints,
                 str(rel.get("relation") or "").strip(),
@@ -1039,19 +1298,31 @@ class T1Extractor:
             return []
 
         normalized: List[Dict] = []
-        for idx, item in enumerate(assets, start=1):
+        for item in assets:
             if isinstance(item, str):
                 item = {"description": item}
             if not isinstance(item, dict):
                 continue
 
-            asset_type = str(item.get("asset_type") or item.get("type") or "other").strip().lower()
+            asset_type = cls._clean_str(item.get("asset_type") or item.get("type") or "other").lower()
             if asset_type not in cls._ASSET_TYPES:
                 asset_type = "other"
 
-            title = str(item.get("title") or item.get("caption") or "").strip()
-            description = str(item.get("description") or item.get("summary") or "").strip()
-            raw_text = str(item.get("raw_text") or item.get("text") or "").strip()
+            title = cls._clean_str(item.get("title") or item.get("caption"))
+            description = cls._clean_str(item.get("description") or item.get("summary"))
+            model_raw_text = cls._clean_str(item.get("raw_text") or item.get("text"))
+
+            table = cls._normalize_table(item.get("table"))
+            chart = cls._normalize_chart(item.get("chart"))
+            table_text = cls._table_text(table)
+            chart_text = cls._chart_text(chart)
+
+            # 표는 셀 대응이 보존된 table_text를 raw_text로 사용 (검색/그래프 단계가 raw_text를 씀).
+            # 표가 없거나 비어 있으면 모델이 준 raw_text를 그대로 쓴다.
+            raw_text = table_text or model_raw_text
+            if chart_text:
+                raw_text = f"{raw_text}\n{chart_text}" if raw_text else chart_text
+
             if not (title or description or raw_text):
                 continue
 
@@ -1061,19 +1332,24 @@ class T1Extractor:
             visual_elements = cls._normalize_visual_elements(item.get("visual_elements") or item.get("elements"))
             visual_relations = cls._normalize_visual_relations(item.get("visual_relations") or item.get("relations"))
             layout = cls._normalize_visual_layout(item.get("layout"))
+            color_legend = cls._normalize_color_legend(item.get("color_legend"))
+            label_by_id = {e["id"]: (e.get("label") or e["id"]) for e in visual_elements}
 
             normalized.append(
                 {
-                    "asset_index": idx,
+                    "asset_index": len(normalized) + 1,
                     "asset_type": asset_type,
                     "title": title,
                     "description": description,
                     "raw_text": raw_text,
+                    "table": table,
+                    "chart": chart,
+                    "color_legend": color_legend,
                     "visual_elements": visual_elements,
                     "visual_relations": visual_relations,
                     "layout": layout,
-                    "visual_elements_text": cls._visual_elements_text(visual_elements),
-                    "visual_relations_text": cls._visual_relations_text(visual_relations),
+                    "visual_elements_text": cls._visual_elements_text(visual_elements, color_legend),
+                    "visual_relations_text": cls._visual_relations_text(visual_relations, label_by_id),
                     "layout_text": cls._visual_layout_text(layout),
                     "bbox": bbox,
                 }
