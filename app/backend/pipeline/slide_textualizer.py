@@ -92,6 +92,13 @@ class Config:
     openai_max_tokens_ceiling: int = int(os.getenv("GRAPHLEC_SLIDE_TEXTUALIZER_OPENAI_MAX_TOKENS_CEILING", "32768"))
     gemini_max_tokens: int = int(os.getenv("GRAPHLEC_SLIDE_TEXTUALIZER_GEMINI_MAX_TOKENS", "32768"))
     gemini_max_tokens_ceiling: int = int(os.getenv("GRAPHLEC_SLIDE_TEXTUALIZER_GEMINI_MAX_TOKENS_CEILING", "65536"))
+    # Gemini 2.5 thinking 토큰 예산. 비워 두면 모델 기본값(동적). 0이면 thinking 끔.
+    # thinking 토큰은 출력 단가로 과금되고 max_output_tokens 한도에도 포함된다.
+    gemini_thinking_budget: Optional[int] = (
+        int(os.environ["GRAPHLEC_SLIDE_TEXTUALIZER_GEMINI_THINKING_BUDGET"])
+        if os.getenv("GRAPHLEC_SLIDE_TEXTUALIZER_GEMINI_THINKING_BUDGET", "").strip()
+        else None
+    )
 
     def __post_init__(self):
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -213,10 +220,11 @@ T1_EXTRACTION_PROMPT = """
 visual_assets 추출 규칙:
 - 슬라이드 안의 표/다이어그램/그림/차트/목록 등 독립적인 시각자료를 배열로 분리
 - 한 슬라이드에 표와 다이어그램이 함께 있으면 항목 2개로 분리
-- 텍스트 불릿만 있는 일반 슬라이드는 목록 구조가 의미 전달의 핵심일 때만 "list"로 포함
+- 일반 글머리표 목록(텍스트만 나열된 불릿)은 visual_assets에 넣지 말 것 (raw_text/structure에 이미 있음).
+  목록이 도형/색/아이콘/화살표/번호 배지 등으로 시각화된 경우에만 "list"로 포함
 - 시각자료가 없으면 빈 배열 []
 - description은 각 시각자료의 의미를 요약하고, raw_text는 내부에 보이는 텍스트를 원문에 가깝게 기재
-  (표의 raw_text는 raw_text 규칙과 같이 한 행을 한 줄로, 셀은 " | "로 구분)
+  (표는 table 필드에만 작성하고 raw_text는 빈 문자열로 둘 것 — 표 텍스트는 table로부터 자동 생성된다)
 - visual_elements는 화살표, 박스, 아이콘, 레이어, 말풍선, 라벨, 선, 축 등 질문 대상이 될 수 있는 시각 요소를 분리
 - visual_relations는 화살표/선/위치/포함 관계가 무엇을 연결하고 무엇을 의미하는지 분리
 - layout은 상단/중앙/하단/좌/우 등 공간 배치가 의미를 갖는 경우에만 작성
@@ -224,6 +232,7 @@ visual_assets 추출 규칙:
   - headers는 머리글 행의 열 이름, rows는 각 행의 셀 값을 headers 순서대로 나열
   - 행 이름(첫 열)도 셀로 포함하고, 병합된 셀은 해당하는 각 행에 같은 값을 반복해서 채울 것
   - 머리글이 없으면 headers는 빈 배열 []
+  - table을 작성한 시각자료에는 셀마다 table_cell 요소를 만들지 말 것 (table과 중복)
 - chart: asset_type이 "chart"일 때만 작성. 축 이름, 단위, 계열별 값(읽을 수 있는 만큼)과 추세
 - visual_elements 작성 규칙:
   - id는 요소마다 고유하게 "e1", "e2", ... 로 부여
@@ -276,7 +285,8 @@ slide_emphasis 추출 규칙:
   마커 색이 주황·빨강이더라도, 그 옆 텍스트 자체가 같은 색이 아니라면 "color" 강조로 포함하지 말 것.
 - 강조 요소가 없으면 빈 배열 []
 - bbox: 정규화 좌표 (0.0~1.0, 좌상단 기준) {"x": float, "y": float, "w": float, "h": float}
-- color: 텍스트 색상이 강조 이유일 때만 기재 (예: "red", "orange"), 아니면 null
+- color: 텍스트 색상이 강조 이유일 때만 기재, 아니면 null.
+  색 이름은 red, orange, yellow, green, blue, navy, purple, pink, brown, gray, black, white 중에서 고를 것
 """
 
 # annot 있는 슬라이드 (이미지 2장):
@@ -357,7 +367,9 @@ T1_EXTRACTION_PROMPT_WITH_ANNOT = """
   - 교수가 직접 쓴 손글씨/필기는 무시하고 인쇄된 원본 텍스트만 추출
 """ + _CONTENT_EXTRACTION_RULES + """
 [visual_assets]
-  - 표의 raw_text는 raw_text 규칙과 같이 한 행을 한 줄로, 셀은 " | "로 구분할 것.
+  - 표는 table 필드에만 작성하고 시각자료의 raw_text는 빈 문자열로 둘 것 (표 텍스트는 table로부터 자동 생성된다).
+  - 일반 글머리표 목록(텍스트만 나열된 불릿)은 visual_assets에 넣지 말 것 (raw_text/structure에 이미 있음).
+    목록이 도형/색/아이콘/화살표/번호 배지 등으로 시각화된 경우에만 "list"로 포함
   - visual_assets는 Image 2 (LAST_ANNOT)의 완전 전개 상태를 기준으로 추출하되,
     교수 필기/손글씨/강의 중 추가된 선과 도형은 포함하지 말 것.
   - 한 슬라이드에 표/다이어그램/그림/차트/목록이 여러 개 있으면 visual_assets 배열에 각각 분리할 것.
@@ -370,6 +382,7 @@ T1_EXTRACTION_PROMPT_WITH_ANNOT = """
     - headers는 머리글 행의 열 이름, rows는 각 행의 셀 값을 headers 순서대로 나열
     - 행 이름(첫 열)도 셀로 포함하고, 병합된 셀은 해당하는 각 행에 같은 값을 반복해서 채울 것
     - 머리글이 없으면 headers는 빈 배열 []
+    - table을 작성한 시각자료에는 셀마다 table_cell 요소를 만들지 말 것 (table과 중복)
   - chart: asset_type이 "chart"일 때만 작성. 축 이름, 단위, 계열별 값(읽을 수 있는 만큼)과 추세
   - visual_elements 작성 규칙:
     - id는 요소마다 고유하게 "e1", "e2", ... 로 부여
@@ -422,7 +435,8 @@ T1_EXTRACTION_PROMPT_WITH_ANNOT = """
     마커 색이 주황·빨강이더라도, 그 옆 텍스트 자체가 같은 색이 아니라면 "color" 강조로 포함하지 말 것.
   - 강조 요소가 없으면 빈 배열 []
   - bbox: 정규화 좌표 (0.0~1.0, 좌상단 기준) {"x": float, "y": float, "w": float, "h": float}
-  - color: 텍스트 색상이 강조 이유일 때만 기재 (예: "red", "orange"), 아니면 null
+  - color: 텍스트 색상이 강조 이유일 때만 기재, 아니면 null.
+    색 이름은 red, orange, yellow, green, blue, navy, purple, pink, brown, gray, black, white 중에서 고를 것
 """
 
 
@@ -885,6 +899,11 @@ class T1Extractor:
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         max_output_tokens=max_tokens,
+                        thinking_config=(
+                            types.ThinkingConfig(thinking_budget=self.config.gemini_thinking_budget)
+                            if self.config.gemini_thinking_budget is not None
+                            else None
+                        ),
                     )
                 )
                 try:
@@ -1018,7 +1037,7 @@ class T1Extractor:
                 buckets[key] = {
                     "text":   text,
                     "types":  [t],
-                    "color":  item.get("color"),
+                    "color":  T1Extractor._normalize_color(item.get("color")) or None,
                     "bbox":   item.get("bbox"),
                 }
             else:
@@ -1026,7 +1045,7 @@ class T1Extractor:
                     buckets[key]["types"].append(t)
                 # color가 있으면 채움 (첫 항목에 없을 수도 있으므로)
                 if not buckets[key]["color"] and item.get("color"):
-                    buckets[key]["color"] = item.get("color")
+                    buckets[key]["color"] = T1Extractor._normalize_color(item.get("color")) or None
 
         # ── 2단계: 최종 리스트 생성 ────────────────────────────────────────── #
         filtered = []
@@ -1078,6 +1097,29 @@ class T1Extractor:
         text = cls._BULLET_RE.sub("", cls._clean_str(value))
         return re.sub(r"\s{2,}", " ", text).strip()
 
+    # 모델이 목록 밖 이름을 쓴 경우 12개 기본 색으로 맞춘다 (목록에도 없으면 소문자 그대로 둔다)
+    _COLOR_SYNONYMS = {
+        "grey": "gray", "silver": "gray", "dark gray": "gray", "light gray": "gray",
+        "dark blue": "navy", "navy blue": "navy",
+        "light blue": "blue", "sky blue": "blue", "skyblue": "blue", "cyan": "blue", "teal": "blue",
+        "dark red": "red", "crimson": "red", "scarlet": "red", "maroon": "brown",
+        "gold": "yellow", "amber": "orange",
+        "violet": "purple", "lavender": "purple", "magenta": "pink",
+        "lime": "green", "dark green": "green", "light green": "green", "olive": "green",
+        "beige": "brown",
+        "빨강": "red", "빨간색": "red", "주황": "orange", "주황색": "orange", "노랑": "yellow", "노란색": "yellow",
+        "초록": "green", "초록색": "green", "파랑": "blue", "파란색": "blue", "남색": "navy", "보라": "purple",
+        "보라색": "purple", "분홍": "pink", "분홍색": "pink", "갈색": "brown", "회색": "gray", "검정": "black",
+        "검은색": "black", "흰색": "white", "하얀색": "white",
+    }
+
+    @classmethod
+    def _normalize_color(cls, color: Any) -> str:
+        value = cls._clean_str(color).lower()
+        if value in ("", "null", "none"):
+            return ""
+        return cls._COLOR_SYNONYMS.get(value, value)
+
     @classmethod
     def _color_text(cls, color: str) -> str:
         """'red' → '빨강(red)'. 목록 밖의 값은 그대로 둔다."""
@@ -1118,7 +1160,9 @@ class T1Extractor:
 
             for key in cls._ELEMENT_OPTIONAL_STR_FIELDS:
                 value = cls._clean_str(item.get(key))
-                if key in ("shape", "fill_color", "border_color", "text_color", "line_style"):
+                if key in ("fill_color", "border_color", "text_color"):
+                    value = cls._normalize_color(value)
+                elif key in ("shape", "line_style"):
                     value = value.lower()
                 if value in cls._DEFAULT_COLORS.get(key, ()):
                     continue
@@ -1292,7 +1336,7 @@ class T1Extractor:
         for item in legend:
             if not isinstance(item, dict):
                 continue
-            color = cls._clean_str(item.get("color")).lower()
+            color = cls._normalize_color(item.get("color"))
             meaning = cls._clean_str(item.get("meaning"))
             if color and meaning:
                 out.append({"color": color, "meaning": meaning})
@@ -1366,6 +1410,22 @@ class T1Extractor:
                 lines.append(f"{key}: {value_s}")
         return "\n".join(lines)
 
+    _PLAIN_TEXT_ELEMENT_TYPES = {"text_block", "label", "other"}
+    _ELEMENT_VISUAL_FIELDS = ("shape", "fill_color", "border_color", "text_color", "line_style",
+                              "color_meaning", "parent_id", "order")
+
+    @classmethod
+    def _is_plain_text_list(cls, elements: List[Dict], relations: List[Dict], color_legend: List[Dict]) -> bool:
+        """도형/색/관계 등 시각 정보 없이 텍스트 항목만 나열된 목록인지."""
+        if relations or color_legend:
+            return False
+        for e in elements:
+            if e.get("type") not in cls._PLAIN_TEXT_ELEMENT_TYPES:
+                return False
+            if any(e.get(k) not in (None, "") for k in cls._ELEMENT_VISUAL_FIELDS):
+                return False
+        return True
+
     @classmethod
     def _normalize_visual_assets(cls, assets: Any) -> List[Dict]:
         if not isinstance(assets, list):
@@ -1404,9 +1464,15 @@ class T1Extractor:
             if not isinstance(bbox, dict):
                 bbox = None
             visual_elements = cls._normalize_visual_elements(item.get("visual_elements") or item.get("elements"))
+            if table:
+                # 표 내용은 table로 이미 보존되므로 셀 단위 요소는 중복이다
+                visual_elements = [e for e in visual_elements if e.get("type") != "table_cell"]
             visual_relations = cls._normalize_visual_relations(item.get("visual_relations") or item.get("relations"))
             layout = cls._normalize_visual_layout(item.get("layout"))
             color_legend = cls._normalize_color_legend(item.get("color_legend"))
+            if asset_type == "list" and cls._is_plain_text_list(visual_elements, visual_relations, color_legend):
+                # 텍스트만 나열된 목록은 슬라이드 raw_text/structure와 중복이라 시각자료로 남기지 않는다
+                continue
             label_by_id = {e["id"]: (e.get("label") or e["id"]) for e in visual_elements}
 
             normalized.append(
