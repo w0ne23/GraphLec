@@ -81,9 +81,10 @@ def _format_visual_assets(slide: dict[str, Any]) -> str:
             label += f" - {title}"
         items.append(f"{label}\n{body}".strip())
 
-    if items:
-        return "\n\n".join(items)
-    return _clean_text(slide.get("t1_structure"))
+    structure = _clean_text(slide.get("t1_structure"))
+    if structure and not any(structure in item for item in items):
+        items.insert(0, structure)
+    return "\n\n".join(items)
 
 
 def _as_float(value: Any, default: float = 0.0) -> float:
@@ -291,6 +292,67 @@ def slide_to_block(
     return "\n\n".join(line for line in lines if line).strip()
 
 
+BASELINES = ("L1", "L2", "L3")
+
+
+def comparison_document(data: dict) -> tuple[str, list[tuple[int, int, str, str]]]:
+    """Plain GraphRAG input; only L4 has a separate character-to-graph map."""
+    profile = data["evidence_profile"]
+    text = []
+    spans = []
+    offset = 0
+
+    def append(value, *, segment="", slide="", separator="\n\n"):
+        nonlocal offset
+        value = value.strip()
+        if not value:
+            return
+        if text:
+            text.append(separator)
+            offset += len(separator)
+        if segment or slide:
+            spans.append((offset, offset + len(value), segment, slide))
+        text.append(value)
+        offset += len(value)
+
+    if profile in BASELINES:
+        fields = {"evidence_profile", "transcript"}
+        if profile != "L1":
+            fields.add("printed_text")
+        if profile == "L3":
+            fields.add("visual_text")
+        if (set(data) != fields or not isinstance(data.get("transcript"), str)
+                or not data["transcript"].strip()):
+            raise ValueError(f"{profile}: rebuild from raw sources, not a structural graph")
+        append(data["transcript"])
+        printed = data.get("printed_text", [])
+        visuals = data.get("visual_text", [""] * len(printed))
+        if (not isinstance(printed, list) or not isinstance(visuals, list)
+                or len(printed) != len(visuals) or (profile != "L1" and not printed)):
+            raise ValueError("Invalid comparison document")
+        for literal, visual in zip(printed, visuals):
+            append(literal)
+            append(visual)
+    elif profile == "L4":
+        for scene in data["scenes"]:
+            for ctx in scene["contexts"]:
+                for seg in ctx["segments"]:
+                    append(seg["text"], segment=seg["segment_id"], separator=" ")
+        seen = set()
+        for scene in data["scenes"]:
+            if scene.get("text_source") == "video":
+                continue
+            key = scene["representative_scene_number"]
+            if key in seen:
+                continue
+            seen.add(key)
+            append(scene["slide_text"], slide=scene["slide_id"])
+            append(_format_visual_assets(scene), slide=scene["slide_id"])
+    else:
+        raise ValueError(f"Unknown evidence profile: {profile}")
+    return "".join(text) + "\n", spans
+
+
 def fused_to_graphrag_text(
     fused: dict[str, Any],
     *,
@@ -300,6 +362,9 @@ def fused_to_graphrag_text(
     keyword_min_score: float = 0.0,
     include_keyword_scores: bool = True,
 ) -> str:
+    profile = fused.get("evidence_profile")
+    if profile:
+        return comparison_document(fused)[0]
     slides = fused.get("scenes") or fused.get("slides") or []
     metadata = fused.get("metadata") or {}
     lecture_name = stem or _clean_inline(metadata.get("stem")) or "lecture"

@@ -1,0 +1,44 @@
+name: graphlec-evaluation
+services:
+  graph:
+    image: neo4j:5.12
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in .env}
+    volumes:
+      - graph:/data
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p \"$${NEO4J_AUTH#*/}\" 'RETURN 1' >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+  evaluation:
+    build:
+      context: .
+      dockerfile: app/backend/Dockerfile
+      target: evaluation
+      args:
+        TORCH_CPU_ONLY: "1"
+    depends_on:
+      graph:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${GRAPHLEC_EVALUATION_PORT:-8780}:8780"
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?Set OPENAI_API_KEY in .env}
+      GROQ_API_KEY: ${GROQ_API_KEY:?Set GROQ_API_KEY in .env}
+      GRAPHLEC_EVALUATION_MODEL: ${GRAPHLEC_EVALUATION_MODEL:-gpt-6-luna}
+      NEO4J_URI: bolt://graph:7687
+      NEO4J_USER: neo4j
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in .env}
+    volumes:
+      - lectures:/app/local_storage/evaluation
+      - models:/root/.cache
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8780/api/evaluation')"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+volumes:
+  graph:
+  lectures:
+  models:

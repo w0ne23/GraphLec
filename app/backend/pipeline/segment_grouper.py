@@ -83,19 +83,9 @@ def decide_semantic_merges(groups: list[dict]) -> set[int]:
 설명은 쓰지 말고 JSON만 출력하세요.
 """
 
-    def call_api():
-        return gemini_client_2.models.generate_content(
-            model=GEMINI_GENERATIVE_MODEL,
-            contents=[types.Part.from_text(text=prompt)],
-            config=types.GenerateContentConfig(
-                temperature=0.1,
-                max_output_tokens=2048,
-            ),
-        )
-
     try:
-        response = api_call_with_retry(call_api)
-        text = response.text.strip()
+        from .preprocess_llm import call_preprocess_llm
+        text = call_preprocess_llm(prompt, stage="stage3b_semantic_merges")
 
         if "```json" in text:
             text = text.split("```json")[1].split("```")[0].strip()
@@ -105,9 +95,8 @@ def decide_semantic_merges(groups: list[dict]) -> set[int]:
         data = json.loads(text)
         merge_after = data.get("merge_after", [])
         return {int(i) for i in merge_after if 0 <= int(i) < len(groups) - 1}
-    except Exception:
-        # 실패 시 의미 기반 병합 없이 진행
-        return set()
+    except Exception as exc:
+        raise RuntimeError("Semantic merge classification failed") from exc
 
 
 def decide_context_breaks(groups: list[dict]) -> set[int]:
@@ -152,19 +141,9 @@ break_after의 각 숫자 i는 "segment i까지 현재 context로 묶고, segmen
 끊을 지점이 없으면 빈 배열을 반환하세요. 설명은 쓰지 말고 JSON만 출력하세요.
 """
 
-    def call_api():
-        return gemini_client_2.models.generate_content(
-            model=GEMINI_GENERATIVE_MODEL,
-            contents=[types.Part.from_text(text=prompt)],
-            config=types.GenerateContentConfig(
-                temperature=0.1,
-                max_output_tokens=2048,
-            ),
-        )
-
     try:
-        response = api_call_with_retry(call_api)
-        text = response.text.strip()
+        from .preprocess_llm import call_preprocess_llm
+        text = call_preprocess_llm(prompt, stage="stage3b_context_breaks")
 
         if "```json" in text:
             text = text.split("```json")[1].split("```")[0].strip()
@@ -174,9 +153,8 @@ break_after의 각 숫자 i는 "segment i까지 현재 context로 묶고, segmen
         data = json.loads(text)
         break_after = data.get("break_after", [])
         return {int(i) for i in break_after if 0 <= int(i) < len(groups) - 1}
-    except Exception:
-        # 실패 시 scene 내부 발화 흐름을 최대한 보존한다.
-        return set()
+    except Exception as exc:
+        raise RuntimeError("Context segmentation failed") from exc
 
 
 _OPERATIONAL_CONTEXT_RE = re.compile(
@@ -259,28 +237,17 @@ def decide_merge_pair(current_text: str, next_text: str, max_chars: int = 400) -
 
 추가 설명이나 다른 문장은 쓰지 말고, "MERGE" 또는 "SPLIT" 중 하나만 출력하세요."""
 
-    def call_api():
-        return gemini_client_2.models.generate_content(
-            model=GEMINI_GENERATIVE_MODEL,
-            contents=[types.Part.from_text(text=prompt)],
-            config=types.GenerateContentConfig(
-                temperature=0.1,
-                max_output_tokens=256,
-            ),
-        )
-
     try:
-        response = api_call_with_retry(call_api)
-        text = (response.text or "").strip().upper()
+        from .preprocess_llm import call_preprocess_llm
+        text = call_preprocess_llm(prompt, stage="stage3b_merge_pair", json_output=False).upper()
         if "MERGE" in text and "SPLIT" not in text:
             return True
         if "SPLIT" in text and "MERGE" not in text:
             return False
         # 애매하면 보수적으로 분리
         return False
-    except Exception:
-        # 실패 시 보수적으로 분리
-        return False
+    except Exception as exc:
+        raise RuntimeError("Context pair classification failed") from exc
 
 
 def group_segments_by_context(

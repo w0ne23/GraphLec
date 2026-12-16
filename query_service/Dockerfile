@@ -16,6 +16,7 @@ ENV PYTHONPATH=/app
 
 COPY query_service/ ./query_service/
 COPY app/backend/pipeline/lance_ingest.py ./pipeline/lance_ingest.py
+COPY app/backend/pipeline/ink_before_speech.py app/backend/pipeline/contextual_deixis.py ./pipeline/
 COPY app/backend/pipeline/embedding_utils.py ./pipeline/embedding_utils.py
 COPY app/backend/pipeline/cost_report.py ./pipeline/cost_report.py
 RUN touch ./pipeline/__init__.py

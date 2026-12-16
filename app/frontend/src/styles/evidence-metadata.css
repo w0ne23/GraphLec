@@ -1,0 +1,11 @@
+.evidence-metrics { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--b1); font-size: 13px; min-width: 0; }
+.evidence-metrics summary { cursor: pointer; color: var(--blue); font-weight: 600; }
+.evidence-metrics ol { margin: 8px 0 0; padding-left: 22px; }
+.evidence-metrics li { padding: 8px 0; overflow-wrap: anywhere; }
+.evidence-metrics li + li { border-top: 1px solid var(--b1); }
+.evidence-metrics code, .evidence-metrics .em-slide { color: var(--t3); font-size: 12px; }
+.evidence-metrics p { margin: 4px 0; white-space: pre-line; }
+.evidence-metrics dl { display: flex; flex-wrap: wrap; gap: 3px 14px; margin: 5px 0; }
+.evidence-metrics dl div { display: flex; gap: 5px; }
+.evidence-metrics dt { color: var(--t3); }
+.evidence-metrics dd { margin: 0; font-variant-numeric: tabular-nums; }

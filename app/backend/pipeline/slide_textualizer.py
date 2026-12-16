@@ -2,18 +2,17 @@
 슬라이드 텍스트화 파이프라인 (Stage 1)
 
 슬라이드 이미지 내의 텍스트, 다이어그램, 표 등 시각 요소를
-Gemini Vision을 통해 텍스트로 변환합니다.
+VLM으로 텍스트로 변환합니다.
 
 Input:
   - output_slides/ 폴더: slide_extractor.py 출력 디렉토리
-    ├── scene_001_base.jpg         ← annot 없을 때 사용
+    ├── scene_001_base.jpg         ← 인쇄 문자 및 시각 구조
     ├── scene_001_annot_01.jpg
     ├── scene_001_annot_NN.jpg     ← 교수 필기/강조 프레임
     ├── metadata.json
     └── ...
 
-  annot 프레임이 있으면 마지막 annot 프레임을 텍스트 추출 기준으로 사용한다.
-  annot이 없으면 base 프레임을 사용한다.
+  재방문은 최초 기준 화면을 공유하고 필기 프레임은 별도 처리한다.
 
 Output:
   - slide_textualized.json: 텍스트화 결과
@@ -30,8 +29,10 @@ import os
 import re
 import json
 import base64
+import hashlib
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -75,20 +76,56 @@ class Config:
     slides_dir: Path = Path("output_slides")     # slide_extractor.py 출력 디렉토리
     output_dir: Path = Path("output")
     output_filename: str = "slide_textualized.json"  # 저장 파일명 ({stem}_slide_textualized.json)
-    provider: str = os.getenv("GRAPHLEC_SLIDE_TEXTUALIZER_PROVIDER", "gemini")
+    provider: str = os.getenv("GRAPHLEC_SLIDE_TEXTUALIZER_PROVIDER", "openai")
     model: str = os.getenv(
         "GRAPHLEC_SLIDE_TEXTUALIZER_MODEL",
-        os.getenv("GRAPHLEC_OPENAI_TEXTUALIZER_MODEL", "gpt-4.1-mini"),
+        os.getenv("GRAPHLEC_OPENAI_TEXTUALIZER_MODEL", "gpt-6-luna"),
     )
     gemini_model: str = GEMINI_GENERATIVE_MODEL
     max_retries: int = 3
     retry_delay: float = 5.0
+    printed_output: Path | None = None
+    source_video: Path | None = None
 
     def __post_init__(self):
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
 
-# annot 없는 슬라이드 (이미지 1장): t1 + slide_emphasis 동시 추출
+BASE_POLICY = "first_capture_base_v1"
+
+BASE_CHECK = """첫 이미지가 원본 영상에서 찾은 후보이고 두 번째는 필기 가능성이 있는 비교 화면이다.
+발표자와 커서, 강사가 덧그린 표시만 무시하고 제목·페이지·본문·수식·표·도표·그림과 배치를 대조한다.
+내용이 하나라도 사라지거나 추가되었거나 부분 공개·전환 중이면 다른 화면이다.
+후보에 강사가 추가한 글이나 선이 없고 인쇄 내용 전체가 명확하게 동일할 때만 두 값 모두 true로 한다.
+판독이 불확실하면 false. 설명 없이 JSON {"same_print":true,"candidate_clean":true}만 반환하라."""
+
+TRANSITION_CHECK = """
+뒤에 붙인 보조 화면들은 해당 페이지가 나타나는 과정의 원본 영상이다. 시간순으로 살펴보라.
+인쇄된 글꼴이나 도표의 선·도형이 페이지와 함께 나타나는 경우와 나중에 덧그린 획을 구분하라.
+이미 필기가 남은 화면을 다시 열었거나 선의 출처가 불분명하면 통과시키지 않는다.
+앞의 두 이미지의 인쇄 내용이 서로 같고 첫 이미지가 깨끗하며 모든 요소가 페이지와 함께 나타난 것을
+직접 확인한 경우에만 true로 한다. 불확실하면 false. 최종 출력 형식:
+{"same_print":true,"candidate_clean":true,"visible_from_start":true}
+"""
+
+INK_RECHECK = """
+base_ink는 인쇄된 잉크나 글자의 존재 여부가 아니다. 영상 강의 도중 덧그린 획이 있는지 판단한다.
+화면에 인쇄된 손글씨체 제목, 인쇄 삽화와 수식, 프레젠테이션 테마, 녹화 프로그램 UI는 덧그린 획이 아니다.
+덧그린 획이 안 보이면 base_ink="none", 보이면 "present", 판단이 어려우면 "uncertain"이다.
+UI는 전사하지 않는다. 정답이나 설명을 덧붙이지 않는다.
+"""
+
+PRINT_ONLY_PROMPT = """
+이미지의 인쇄 문자만 원래 언어 그대로 읽어 JSON으로 반환하라.
+{"base_ink":"none 또는 present 또는 uncertain", "raw_text":"인쇄된 글자"}
+제목, 캡션, 그림 속 인쇄 문자, 코드, 수식도 보이는 대로 전사한다.
+필기나 덧그린 표시는 제외한다. 덧쓴 획이 있으면 present, 불확실하면 uncertain, 없으면 none이다.
+고립된 작은 포인터 점, 인쇄된 색상·테두리는 필기가 아니다. 포인터는 전사하지 않는다.
+인쇄되지 않은 구분자, 표 구조, 방향, 연결 관계, 색상, 배치, 요약이나 설명을 만들지 않는다.
+코드나 수식에 원래 있는 기호는 그대로 적는다. 글자가 없으면 빈 문자열을 반환한다.
+"""
+
+# One native pass: literal print, structured visual information, and printed emphasis.
 T1_EXTRACTION_PROMPT = """
 이 슬라이드 이미지에서 슬라이드 유형을 판별하고, 텍스트와 구조 정보, 시각적 강조 요소를 추출하라.
 설명 없이 JSON만 출력.
@@ -96,8 +133,9 @@ T1_EXTRACTION_PROMPT = """
 출력 형식:
 {
   "slide_type": "text" | "image_only" | "mixed",
-  "title": "슬라이드 제목 (없으면 빈 문자열)",
-  "raw_text": "슬라이드에 보이는 모든 텍스트 (위→아래, 좌→우 순서, 줄바꿈은 \\n)",
+  "base_ink": "none" | "present" | "uncertain",
+  "title": "화면에 실제 인쇄된 제목 원문 (없으면 빈 문자열)",
+  "raw_text": "실제 인쇄된 문자만 읽기 순서대로 전사 (줄바꿈은 \\n)",
   "structure": "다이어그램/표/화살표 관계를 텍스트로 기술",
   "visual_assets": [
     {
@@ -152,7 +190,8 @@ slide_type 판별 기준:
 추출 규칙:
 - 제목, 본문, 불릿 포인트, 표 내용, 코드, 다이어그램 레이블 모두 포함
 - 원문 그대로 추출 (요약하지 말 것)
-- 불릿 포인트는 "- " 또는 "• "로 시작
+- raw_text와 title에는 보이지 않는 기호, 제목, 불릿, 행·열 구분자, 관계나 설명을 추가하지 말 것.
+- 도표의 선, 화살표, 배치와 의미는 structure 및 visual_assets에만 기록한다.
 - 줄바꿈은 \\n으로 표시
 - structure 필드: 다이어그램이 없으면 빈 문자열
   예시) "사용자 → 응용소프트웨어 → 운영체제 → 컴퓨터 하드웨어 (위에서 아래 계층 구조)"
@@ -167,11 +206,13 @@ slide_type 판별 기준:
   - layout은 상단/중앙/하단/좌/우 등 공간 배치가 의미를 갖는 경우에만 작성
 
 image_only / mixed 슬라이드 처리:
-- raw_text: 이미지 내에 인쇄된 캡션/레이블 텍스트만 기재 (없으면 빈 문자열)
+- raw_text: 본문과 이미지 내 캡션·레이블 등 인쇄 문자를 모두 기재 (없으면 빈 문자열)
 - structure: 이미지가 보여주는 장면/상황을 한 문장으로 기술
 
 손글씨/필기 처리:
+- base_ink: 강의 중 덧쓴 획이 있으면 present, 인쇄물과 구별하기 어려우면 uncertain, 없으면 none. 고립된 포인터 점은 제외.
 - 슬라이드 위에 교수가 직접 쓴 손글씨, 밑줄, 동그라미, 화살표 등 필기는 모두 무시
+- 필기는 structure, visual_assets의 도형 및 연결 관계에도 포함하지 말 것.
 - 인쇄된 슬라이드 원본 텍스트만 추출할 것
 
 slide_emphasis 추출 규칙:
@@ -308,9 +349,7 @@ class SlideLoader:
     """
     slide_extractor.py 출력 디렉토리에서 텍스트 추출 대상 이미지 로드.
 
-    선택 전략:
-      - annot 프레임이 있는 슬라이드 → 마지막 annot 프레임 사용
-      - annot이 없는 슬라이드 → base 프레임 사용
+    같은 슬라이드의 첫 base를 사용하고 필기 프레임 존재 여부는 별도로 보존한다.
 
     타임스탬프는 metadata.json에서 읽고, 없으면 파일명 패턴으로 폴백.
     """
@@ -336,6 +375,9 @@ class SlideLoader:
         with open(metadata_path, encoding="utf-8") as f:
             metadata = json.load(f)
 
+        return self._from_entries(metadata)
+
+    def _from_entries(self, metadata: list[dict]) -> List[Dict]:
         slide_number_lookup = self._build_slide_number_lookup(metadata)
 
         # scene_index 기준으로 base / annot 분류
@@ -347,31 +389,19 @@ class SlideLoader:
             if idx is None:
                 continue
             if entry.get("capture_type") == "base":
+                if idx in base_entries:
+                    raise ValueError(f"Duplicate base frame for scene {idx}")
                 base_entries[idx] = entry
             elif entry.get("capture_type") in ("annot", "annotation"):
                 annot_entries.setdefault(idx, []).append(entry)
 
+        if missing := set(annot_entries) - set(base_entries):
+            raise ValueError(f"Missing base frames for scenes {sorted(missing)}")
         scene_records = []
         for scene_num in sorted(base_entries.keys()):
             base = base_entries[scene_num]
             annots = annot_entries.get(scene_num, [])
             scene_type = base.get("scene_type", "slide")
-
-            if annots:
-                last_annot = max(
-                    annots,
-                    key=lambda x: (
-                        int(x.get("annot_index", 0) or 0),
-                        float(x.get("timestamp_sec", 0.0) or 0.0),
-                    ),
-                )
-                target = last_annot
-                source = f"last_annot (annot_index={last_annot.get('annot_index')})"
-                text_image_has_annot = True
-            else:
-                target = base
-                source = "base"
-                text_image_has_annot = False
 
             canonical = (
                 base.get("slide_canonical_index")
@@ -391,36 +421,15 @@ class SlideLoader:
                 "timestamp": base.get("timestamp_sec", 0.0),
                 "scene_type": scene_type,
                 "base_entry": base,
-                "target_entry": target,
                 "has_annot": bool(annots),
                 "has_teacher_annotation": bool(annots),
-                "text_image_has_annot": text_image_has_annot,
-                "text_source": source,
             })
 
-        # 같은 slide family는 가장 정보가 많은 representative scene 하나만 LLM 입력으로 사용
-        canonical_representatives: Dict[int, dict] = {}
+        # Later visits can still display handwriting from the first explanation.
+        canonical_representatives = {}
         for record in scene_records:
-            if record.get("scene_type") == "video":
-                continue
-            canonical = record["slide_canonical_number"]
-            current = canonical_representatives.get(canonical)
-            score = (
-                1 if record["text_image_has_annot"] else 0,
-                float(record["timestamp"]),
-                int(record["scene_number"]),
-            )
-            if current is None or score > current["_rep_score"]:
-                canonical_representatives[canonical] = {
-                    "_rep_score": score,
-                    "scene_number": record["scene_number"],
-                    "target_entry": record["target_entry"],
-                    "base_entry": record["base_entry"],
-                    "text_image_has_annot": record["text_image_has_annot"],
-                    "has_teacher_annotation": record["has_teacher_annotation"],
-                    "text_source": record["text_source"],
-                }
-
+            if record["scene_type"] != "video":
+                canonical_representatives.setdefault(record["slide_canonical_number"], record)
         slides = []
         for record in scene_records:
             if record.get("scene_type") == "video":
@@ -456,17 +465,10 @@ class SlideLoader:
             canonical = record["slide_canonical_number"]
             rep = canonical_representatives[canonical]
 
-            image_path = self.slides_dir / rep["target_entry"]["filename"]
-            if not image_path.exists():
-                logger.warning(f"파일 없음: {image_path}, base로 재시도")
-                image_path = self.slides_dir / rep["base_entry"]["filename"]
-                if not image_path.exists():
-                    logger.warning(f"base도 없음: {image_path}, 스킵")
-                    continue
-                record["text_source"] = "base (fallback)"
-
-            base_image_path = self.slides_dir / rep["base_entry"]["filename"]
-
+            image_path = self.slides_dir / rep["base_entry"]["filename"]
+            if not image_path.is_file() or re.search(r"_annot(?:ation)?[_\d.]", image_path.resolve().name, re.I):
+                raise ValueError(f"Missing or invalid first base frame: {image_path}")
+            image = Image.open(image_path).convert("RGB")
             slides.append({
                 "scene_number":  record["scene_number"],
                 "scene_index":   record["scene_index"],
@@ -478,22 +480,16 @@ class SlideLoader:
                 "representative_scene_number": rep["scene_number"],
                 "timestamp":      record["timestamp"],  # 타임스탬프는 현재 scene 기준
                 "image_path":     str(image_path),
-                "image":          Image.open(image_path).convert("RGB"),
-                "base_image":     Image.open(base_image_path).convert("RGB"),
+                "image":          image,
+                "base_image":     image,
                 "has_annot":      record["has_annot"],
                 "has_teacher_annotation": record["has_teacher_annotation"],
-                "text_image_has_annot": rep["text_image_has_annot"],
-                "text_source":    rep["text_source"],
+                "text_image_has_annot": False,
+                "text_source":    "base",
             })
 
         slides.sort(key=lambda x: x["scene_number"])
-        last_annot_count = sum(1 for s in slides if "annot" in s["text_source"])
-        base_count = len(slides) - last_annot_count
-        logger.info(
-            f"✓ Loaded {len(slides)} scenes from metadata.json "
-            f"(unique slides: {len(canonical_representatives)}, "
-            f"last_annot: {last_annot_count}, base: {base_count})"
-        )
+        logger.info("Loaded %d scenes with first-base selection", len(slides))
         return slides
 
     @staticmethod
@@ -521,68 +517,17 @@ class SlideLoader:
         return lookup
 
     def _load_from_filenames(self) -> List[Dict]:
-        """
-        metadata 없을 때 파일명 패턴으로 폴백.
-        annot 있으면 마지막 annot, 없으면 base 사용.
-        """
-        base_pattern  = re.compile(r'slide_(\d+)_base\.(jpg|png)', re.IGNORECASE)
-        annot_pattern = re.compile(r'slide_(\d+)_annot_(\d+)\.(jpg|png)', re.IGNORECASE)
-
-        base_files: Dict[int, Path] = {}
-        annot_files: Dict[int, List[tuple]] = {}  # {slide_num: [(annot_idx, path), ...]}
-
-        for file in self.slides_dir.iterdir():
-            m = base_pattern.match(file.name)
-            if m:
-                base_files[int(m.group(1))] = file
-                continue
-            m = annot_pattern.match(file.name)
-            if m:
-                num, idx = int(m.group(1)), int(m.group(2))
-                annot_files.setdefault(num, []).append((idx, file))
-
-        slides = []
-        for slide_num in sorted(base_files.keys()):
-            base_path = base_files[slide_num]
-            annots = annot_files.get(slide_num, [])
-
-            if annots:
-                last_annot_path = max(annots, key=lambda x: x[0])[1]
-                target_path = last_annot_path
-                source = f"last_annot"
-                text_image_has_annot = True
-            else:
-                target_path = base_path
-                source = "base"
-                text_image_has_annot = False
-
-            slides.append({
-                "scene_number": slide_num,
-                "scene_index": slide_num,
-                "scene_type": "slide",
-                "slide_number": slide_num,
-                "slide_canonical_number": slide_num,
-                "slide_visit_order": 1,
-                "slide_is_revisit": False,
-                "representative_scene_number": slide_num,
-                "timestamp":    0.0,
-                "image_path":   str(target_path),
-                "image":        Image.open(target_path).convert("RGB"),
-                "base_image":   Image.open(base_path).convert("RGB"),
-                "has_annot":    bool(annots),
-                "has_teacher_annotation": bool(annots),
-                "text_image_has_annot": text_image_has_annot,
-                "text_source":  source,
-            })
-
-        last_annot_count = sum(1 for s in slides if "annot" in s["text_source"])
-        base_count = len(slides) - last_annot_count
-        logger.info(
-            f"✓ Loaded {len(slides)} slides from filenames "
-            f"(last_annot: {last_annot_count}, base: {base_count})"
-        )
-        return slides
-
+        pattern = re.compile(r"(?:slide|scene)_(\d+)_(base|annot_\d+)\.(jpg|png)", re.I)
+        entries = []
+        for path in self.slides_dir.iterdir():
+            match = pattern.fullmatch(path.name)
+            if match:
+                number = int(match[1])
+                entries.append({
+                    "scene_index": number, "slide_number": number, "filename": path.name,
+                    "capture_type": "base" if match[2].lower() == "base" else "annot",
+                })
+        return self._from_entries(entries)
 
 # ============================================================================ #
 #  t1 추출기 (Gemini Vision)                                                    #
@@ -614,18 +559,27 @@ class T1Extractor:
         b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
         return f"data:image/jpeg;base64,{b64}"
 
-    def _call_openai(self, image: Image.Image, base_image: Image.Image = None) -> str:
+    def _call_openai(self, image: Image.Image, base_image: Image.Image = None, *, print_only=False,
+                     check_base=False, recheck=False, transition=()) -> str:
         if base_image is not None:
-            prompt = T1_EXTRACTION_PROMPT_WITH_ANNOT
+            prompt = BASE_CHECK if check_base else T1_EXTRACTION_PROMPT_WITH_ANNOT
             content = [
                 {"type": "text", "text": "Image 1 (BASE):"},
                 {"type": "image_url", "image_url": {"url": self._image_to_data_url(base_image), "detail": "high"}},
                 {"type": "text", "text": "Image 2 (LAST_ANNOT):"},
                 {"type": "image_url", "image_url": {"url": self._image_to_data_url(image), "detail": "high"}},
-                {"type": "text", "text": prompt},
             ]
+            if transition:
+                prompt += TRANSITION_CHECK
+                for _, sec, frame in transition:
+                    content.extend([{"type":"text", "text":f"Video {sec:.3f}s"},
+                                    {"type":"image_url", "image_url":{"url":self._image_to_data_url(frame),
+                                                                    "detail":"high"}}])
+            content.append({"type": "text", "text": prompt})
         else:
-            prompt = T1_EXTRACTION_PROMPT
+            prompt = PRINT_ONLY_PROMPT if print_only else T1_EXTRACTION_PROMPT
+            if print_only and recheck:
+                prompt += INK_RECHECK
             content = [
                 {"type": "text", "text": prompt},
                 {"type": "image_url", "image_url": {"url": self._image_to_data_url(image), "detail": "high"}},
@@ -636,25 +590,32 @@ class T1Extractor:
             try:
                 response = self.client.chat.completions.create(
                     model=self.config.model,
-                    messages=[{"role": "user", "content": content}],
+                    messages=([{"role": "system", "content":
+                        "The lecture is in English. Preserve printed text and labels verbatim in their original language. "
+                        "Write visual descriptions, titles, relationships and summaries in English. Do not translate into Korean."}]
+                        if not print_only and os.getenv("GRAPHLEC_TRANSCRIPT_LANGUAGE", "ko").lower() == "en" else [])
+                        + [{"role": "user", "content": content}],
                     response_format={"type": "json_object"},
-                    max_completion_tokens=4096,
-                    temperature=0,
+                    max_completion_tokens=8192,
                 )
                 try:
                     from .cost_report import record_model_call
 
                     record_model_call(
-                        stage="stage2a_slide_textualizer",
+                        stage="stage2a_check_base" if check_base else (
+                            "stage2a_print_only" if print_only else "stage2a_slide_textualizer"),
                         provider="openai",
                         model=self.config.model,
                         response=response,
-                        image_count=2 if base_image is not None else 1,
+                        image_count=2+len(transition) if base_image is not None else 1,
                         prompt_chars=len(prompt),
                     )
                 except Exception:
                     pass
-                return (response.choices[0].message.content or "").strip()
+                text = (response.choices[0].message.content or "").strip()
+                if not text or response.choices[0].finish_reason == "length":
+                    raise RuntimeError("Slide model response is empty or truncated")
+                return text
             except Exception as e:
                 last_exc = e
                 logger.warning(
@@ -858,15 +819,14 @@ class T1Extractor:
             title = str(item.get("title") or item.get("caption") or "").strip()
             description = str(item.get("description") or item.get("summary") or "").strip()
             raw_text = str(item.get("raw_text") or item.get("text") or "").strip()
-            if not (title or description or raw_text):
-                continue
-
             bbox = item.get("bbox")
             if not isinstance(bbox, dict):
                 bbox = None
             visual_elements = cls._normalize_visual_elements(item.get("visual_elements") or item.get("elements"))
             visual_relations = cls._normalize_visual_relations(item.get("visual_relations") or item.get("relations"))
             layout = cls._normalize_visual_layout(item.get("layout"))
+            if not (title or description or raw_text or visual_elements or visual_relations or any(layout.values())):
+                continue
 
             normalized.append(
                 {
@@ -886,7 +846,7 @@ class T1Extractor:
             )
         return normalized
 
-    def _call_gemini(self, image: Image.Image, base_image: Image.Image = None) -> str:
+    def _call_gemini(self, image: Image.Image, base_image: Image.Image = None, *, print_only=False) -> str:
         """재시도 로직 포함 Gemini Vision 호출.
 
         base_image가 주어지면 annot 있는 슬라이드 — 2장 프롬프트 사용:
@@ -894,7 +854,11 @@ class T1Extractor:
           Image 2 (LAST_ANNOT)→ t1 텍스트 추출
         base_image가 없으면 단일 이미지 프롬프트 사용.
         """
+        if print_only and base_image is not None:
+            raise ValueError("Printed OCR requires a single clean base image")
         if self.provider == "openai":
+            if print_only:
+                return self._call_openai(image, print_only=True)
             return self._call_openai(image, base_image=base_image)
 
         if base_image is not None:
@@ -904,7 +868,7 @@ class T1Extractor:
                 T1_EXTRACTION_PROMPT_WITH_ANNOT,
             ]
         else:
-            contents = [T1_EXTRACTION_PROMPT, image]
+            contents = [PRINT_ONLY_PROMPT if print_only else T1_EXTRACTION_PROMPT, image]
 
         last_exc = None
         for attempt in range(self.config.max_retries):
@@ -920,12 +884,13 @@ class T1Extractor:
                     from .cost_report import record_model_call
 
                     record_model_call(
-                        stage="stage2a_slide_textualizer",
+                        stage="stage2a_print_only" if print_only else "stage2a_slide_textualizer",
                         provider="google",
                         model=self.config.gemini_model,
                         response=response,
                         image_count=2 if base_image is not None else 1,
-                        prompt_chars=len(T1_EXTRACTION_PROMPT_WITH_ANNOT if base_image is not None else T1_EXTRACTION_PROMPT),
+                        prompt_chars=len(PRINT_ONLY_PROMPT if print_only else
+                                         T1_EXTRACTION_PROMPT_WITH_ANNOT if base_image is not None else T1_EXTRACTION_PROMPT),
                     )
                 except Exception:
                     pass
@@ -939,6 +904,151 @@ class T1Extractor:
                 if attempt < self.config.max_retries - 1:
                     time.sleep(self.config.retry_delay * (attempt + 1))
         raise last_exc
+
+    def _read_base(self, slide, image, analyze, *, recheck=False):
+        """Never publish a print transcript when either independent pass flags ink."""
+        result = json.loads(self._call_openai(image, print_only=True, recheck=True) if recheck
+                            else self._call_gemini(image, print_only=True))
+        if (not isinstance(result, dict) or set(result) != {"raw_text", "base_ink"}
+                or not isinstance(result["raw_text"], str)):
+            raise ValueError("Unsafe or invalid printed OCR: bad format")
+        if result["base_ink"] != "none":
+            logger.info("Scene %s: print OCR flagged %s", slide.get("scene_number"), result["base_ink"])
+            return None
+        visual = {}
+        if analyze:
+            record = self.extract(dict(slide, image=image, base_image=image))
+            if record["base_ink"] != "none":
+                logger.info("Scene %s: graphic analysis flagged %s", slide.get("scene_number"), record["base_ink"])
+                return None
+            visual = {k: record[k] for k in ("base_ink", "title", "t1_structure", "slide_type",
+                                               "visual_assets", "slide_emphasis")}
+        return result["raw_text"].strip(), visual
+
+    def _recover_print(self, slides, slide, analyze, recovered, *, check_transition=False):
+        from .printed_frames import clean_candidates, page_transition
+        if self.provider != "openai" or not self.config.source_video:
+            return None
+        start = max((s["timestamp"] for s in slides if s["timestamp"] < slide["timestamp"]
+                     and s["scene_type"] != "video"), default=0)
+        earlier = [s.get("print_source_sec", s["timestamp"]) for s in slides
+                   if s["scene_type"] != "video" and s["timestamp"] < start]
+        if recovered:
+            earlier = recovered
+        transition = page_transition(self.config.source_video, slide) if check_transition else []
+        candidates = transition[-1:] if check_transition else clean_candidates(
+                self.config.source_video, slide, start, earlier_pages=earlier, recovered_only=bool(recovered))
+        for index, sec, candidate in candidates:
+            verdict = json.loads(self._call_openai(slide["image"], base_image=candidate, check_base=True,
+                                                     transition=transition))
+            logger.info("Scene %s candidate %.2fs: same print %s, clean %s", slide["scene_number"], sec,
+                        verdict.get("same_print") if isinstance(verdict, dict) else None,
+                        verdict.get("candidate_clean") if isinstance(verdict, dict) else None)
+            if (not isinstance(verdict, dict) or verdict.get("same_print") is not True
+                    or verdict.get("candidate_clean") is not True
+                    or (transition and verdict.get("visible_from_start") is not True)):
+                continue
+            if transition:
+                verdict["transition_frames"] = [entry[0] for entry in transition]
+                verdict["transition_prompt"] = hashlib.sha256(TRANSITION_CHECK.encode()).hexdigest()
+            result = self._read_base(slide, candidate, analyze, recheck=True)
+            if result is None:
+                continue
+            path = self.config.output_dir / "printed_frames" / f"verified_{index:08d}.png"
+            candidate.save(path)
+            logger.info("Recovered matching clean print for scene %s at %.3fs", slide["scene_number"], sec)
+            return *result, {"frame": index, "sec": sec, "verdict": verdict,
+                             "recheck_sha256": hashlib.sha256(INK_RECHECK.encode()).hexdigest(),
+                             "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        return None
+
+    def extract_printed(self, slides: List[Dict], signature: dict, *, analyze=False) -> dict:
+        """A separate native OCR call: no transcript, annotations or diagram analysis."""
+        review = analyze and os.getenv("GRAPHLEC_REVIEW_ONLY_CACHED_PRINT") == "1"
+        if review and any(s.get("has_annot") or s.get("has_teacher_annotation") for s in slides):
+            raise ValueError("Cannot omit a screen with possible annotation dependencies")
+        sources = {}
+        for slide in slides:
+            if slide["scene_type"] == "video":
+                continue
+            if slide.get("text_source") != "base" or slide.get("text_image_has_annot"):
+                raise ValueError("Printed OCR requires an unmarked base")
+            key = str(slide["representative_scene_number"])
+            sources.setdefault(key, slide)
+
+        def read(key, recovered=()):
+            slide = sources[key]
+            if analyze:
+                token = json.dumps([signature, key, PRINT_ONLY_PROMPT, BASE_CHECK], sort_keys=True)
+                cache = self.config.output_dir / "checked_pages" / (hashlib.sha256(token.encode()).hexdigest()+".json")
+                if cache.is_file():
+                    return json.loads(cache.read_bytes())
+                if review:
+                    # Never retry until a clean verdict appears. Preserve only verified
+                    # pages and keep the speech for missing screens in a review copy.
+                    return "", {"base_ink": "uncertain", "text_source": "withheld",
+                                "title": "", "t1_structure": "", "visual_assets": [],
+                                "slide_emphasis": []}, None
+            if recovered:
+                result = None
+            else:
+                result = self._read_base(slide, slide["image"], analyze)
+            if result is not None:
+                page = (*result, None)
+            elif getattr(self, "config", None) and self.config.source_video:
+                page = self._recover_print(slides, slide, analyze, recovered)
+            else:
+                page = None
+            if analyze and page:
+                cache.parent.mkdir(exist_ok=True)
+                tmp = cache.with_suffix(".tmp")
+                tmp.write_text(json.dumps(page, ensure_ascii=False))
+                tmp.replace(cache)
+            return page
+
+        by_image = {}
+        for key in sources:
+            by_image.setdefault(signature["base_sha256"][key], key)
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            results = dict(zip(by_image, pool.map(read, by_image.values())))
+        for digest, key in by_image.items():
+            if results[digest] is None:
+                # Revisited pages may only have an unmarked original recovered
+                # during the first pass. Recheck against the video, not its OCR.
+                earlier = [r[2]["sec"] for r in results.values() if r and r[2]
+                           and r[2]["sec"] < sources[key]["timestamp"]]
+                if earlier:
+                    results[digest] = read(key, earlier)
+                if results[digest] is None and analyze:
+                    results[digest] = self._recover_print(slides, sources[key], analyze, (), check_transition=True)
+                if results[digest] is None:
+                    raise ValueError(f"Unsafe or invalid printed OCR for base {key}: no verified clean frame")
+        pages, recoveries = {}, {}
+        for key in sources:
+            original = signature["base_sha256"][key]
+            pages[key], _, receipt = results[original]
+            if receipt:
+                recoveries[key] = dict(receipt, rejected_sha256=original,
+                                       check_sha256=hashlib.sha256(BASE_CHECK.encode()).hexdigest())
+        withheld = {key: signature["base_sha256"][key] for key in sources
+                    if results[signature["base_sha256"][key]][1].get("text_source") == "withheld"}
+        if withheld:
+            if len(withheld) == len(sources):
+                raise ValueError("No verified screen available")
+            signature["withheld_print"] = withheld
+            logger.warning("REVIEW ONLY: missing verified screen(s): %s", sorted(withheld))
+        if analyze:
+            for s in slides:
+                if s["scene_type"] == "video":
+                    self.extract(s)
+                    continue
+                key = str(s["representative_scene_number"])
+                s.update(results[signature["base_sha256"][key]][1], t1=pages[key])
+        if recoveries:
+            _restore_verified_frames(self.config, slides, signature, recoveries)
+        return {"prompt_sha256": hashlib.sha256(PRINT_ONLY_PROMPT.encode()).hexdigest(),
+                **({"withheld_print": withheld} if withheld else {}),
+                "source_policy": BASE_POLICY, "base_sha256": signature["base_sha256"], "pages": pages}
 
     def extract(self, slide: Dict) -> Dict:
         """단일 슬라이드에서 t1, t1_structure, slide_emphasis 추출"""
@@ -986,7 +1096,9 @@ class T1Extractor:
                 else:
                     raise
 
-            slide["title"]          = result.get("title", f"Slide {slide['slide_number']}")
+            ink = result.get("base_ink")
+            slide["base_ink"] = ink if ink in ("none", "present") else "uncertain"
+            slide["title"]          = result.get("title") or ""
             slide["t1"]             = result.get("raw_text", "")
             slide["t1_structure"]   = result.get("structure", "")
             slide["slide_type"]     = result.get("slide_type", "text")
@@ -1001,6 +1113,7 @@ class T1Extractor:
             logger.error(
                 f"  ✗ t1 extraction failed for slide {slide['slide_number']}: {e}"
             )
+            raise RuntimeError(f"Slide textualization failed for scene {slide.get('scene_number')}") from e
 
         return slide
 
@@ -1024,6 +1137,7 @@ class T1Extractor:
             cache_key = int(slide.get("slide_canonical_number", slide["slide_number"]))
             if cache_key in cache:
                 cached = cache[cache_key]
+                slide["base_ink"] = cached["base_ink"]
                 slide["title"] = cached["title"]
                 slide["t1"] = cached["t1"]
                 slide["t1_structure"] = cached["t1_structure"]
@@ -1038,6 +1152,7 @@ class T1Extractor:
 
             self.extract(slide)
             cache[cache_key] = {
+                "base_ink": slide["base_ink"],
                 "title": slide["title"],
                 "t1": slide["t1"],
                 "t1_structure": slide["t1_structure"],
@@ -1064,6 +1179,97 @@ class T1Extractor:
 #  파이프라인                                                                    #
 # ============================================================================ #
 
+def _source_slides(config: Config):
+    slides = SlideLoader(config.slides_dir).load()
+    if config.source_video is not None:
+        from .printed_frames import select_frames
+        select_frames(slides, config.source_video, config.output_dir / "printed_frames")
+    return slides
+
+
+def extraction_signature(config: Config, slides: List[Dict]) -> dict:
+    """Identify the native model inputs, not just the output filename."""
+    frames = {}
+    for s in slides:
+        if s["scene_type"] == "video":
+            continue
+        key = str(s["representative_scene_number"])
+        if key not in frames:
+            frames[key] = hashlib.sha256(Path(s["image_path"]).read_bytes()).hexdigest()
+    metadata = config.slides_dir / "metadata.json"
+    return {
+        "source_policy": BASE_POLICY,
+        "provider": config.provider,
+        "model": config.model if config.provider.lower() == "openai" else config.gemini_model,
+        "language": os.getenv("GRAPHLEC_TRANSCRIPT_LANGUAGE", "ko"),
+        "prompt_sha256": hashlib.sha256(T1_EXTRACTION_PROMPT.encode()).hexdigest(),
+        "capture_sha256": hashlib.sha256(metadata.read_bytes()).hexdigest() if metadata.is_file() else None,
+        "base_sha256": frames,
+    }
+
+
+def _restore_verified_frames(config, slides, signature, recoveries):
+    for s in slides:
+        key = str(s["representative_scene_number"])
+        if key not in recoveries or s["scene_type"] == "video":
+            continue
+        entry = recoveries[key]
+        verdict = entry["verdict"]
+        if "transition_frames" in verdict and (verdict.get("visible_from_start") is not True
+                or verdict.get("transition_prompt") != hashlib.sha256(TRANSITION_CHECK.encode()).hexdigest()):
+            raise RuntimeError("Transition check changed")
+        if "recheck_sha256" in entry and entry["recheck_sha256"] != hashlib.sha256(INK_RECHECK.encode()).hexdigest():
+            raise RuntimeError("Recheck instructions changed")
+        if (hashlib.sha256(Path(s["image_path"]).read_bytes()).hexdigest() != entry["rejected_sha256"]
+                or entry["check_sha256"] != hashlib.sha256(BASE_CHECK.encode()).hexdigest()
+                or entry["verdict"].get("same_print") is not True
+                or entry["verdict"].get("candidate_clean") is not True):
+            raise RuntimeError("Recovered print inputs or validation changed")
+        path = config.output_dir / "printed_frames" / f"verified_{int(entry['frame']):08d}.png"
+        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        if actual != entry.get("sha256", actual):
+            raise RuntimeError("Recovered print frame changed")
+        s["image_path"], s["print_source_sec"] = str(path), entry["sec"]
+        s["image"] = s["base_image"] = Image.open(path).convert("RGB")
+        signature["base_sha256"][key] = actual
+    signature["verified_recoveries"] = recoveries
+
+
+def validate_text_cache(config: Config, path: Path) -> None:
+    saved = json.loads(path.read_bytes())
+    current = _source_slides(config)
+    signature = extraction_signature(config, current)
+    recoveries = saved.get("metadata", {}).get("verified_recoveries")
+    if recoveries:
+        _restore_verified_frames(config, current, signature, recoveries)
+    if config.printed_output is not None:
+        if not config.printed_output.is_file():
+            raise RuntimeError("Missing separate printed OCR. Use a new output directory.")
+        ocr = json.loads(config.printed_output.read_bytes())
+        withheld = saved.get("metadata", {}).get("withheld_print", {})
+        if withheld or ocr.get("withheld_print"):
+            if (os.getenv("GRAPHLEC_REVIEW_ONLY_CACHED_PRINT") != "1"
+                    or withheld != ocr.get("withheld_print")
+                    or any(not v or signature["base_sha256"].get(k) != v
+                           or ocr["pages"].get(k) != "" for k, v in withheld.items())):
+                raise RuntimeError("Review-only screens cannot be used for evaluation")
+            for scene in current:
+                if str(scene["representative_scene_number"]) in withheld:
+                    scene["text_source"] = "withheld"
+        if (ocr.get("prompt_sha256") != hashlib.sha256(PRINT_ONLY_PROMPT.encode()).hexdigest()
+                or ocr.get("base_sha256") != signature["base_sha256"]):
+            raise RuntimeError("Printed OCR inputs or prompt changed. Use a new output directory.")
+        signature["printed_sha256"] = hashlib.sha256(config.printed_output.read_bytes()).hexdigest()
+    elif saved.get("metadata", {}).get("printed_sha256"):
+        raise RuntimeError("Comparison OCR cannot replace the regular slide cache.")
+    expected = [(s["scene_number"], s["representative_scene_number"], s["text_source"]) for s in current]
+    observed = [(s.get("scene_number"), s.get("representative_scene_number"), s.get("text_source"))
+                for s in saved.get("scenes", [])]
+    if (not current or expected != observed or any(s.get("text_image_has_annot") for s in saved["scenes"])
+            or any(saved.get("metadata", {}).get(k) != v for k, v in signature.items())):
+        raise RuntimeError(f"{path}: slide inputs or model changed. Use a new output directory or --force.")
+
+
 class TextualizationPipeline:
     """슬라이드 텍스트화 파이프라인"""
 
@@ -1081,17 +1287,27 @@ class TextualizationPipeline:
 
         # Stage 1: base 슬라이드 로드
         print("\n" + "-"*70)
-        print("Stage 1: 텍스트 추출 대상 슬라이드 로드 (annot 우선, base fallback)")
+        print("Stage 1: 슬라이드별 최초 기준 화면 로드")
         print("-"*70)
 
-        slides = SlideLoader(self.config.slides_dir).load()
+        slides = _source_slides(self.config)
+        if not slides:
+            raise ValueError(f"No base frames found in {self.config.slides_dir}")
+        signature = extraction_signature(self.config, slides)
 
         # Stage 2: t1 추출 (텍스트 + 구조)
         print("\n" + "-"*70)
-        print("Stage 2: 텍스트화 (Gemini Vision)")
+        print(f"Stage 2: 텍스트화 ({self.config.provider})")
         print("-"*70)
 
-        slides = T1Extractor(self.config).extract_batch(slides)
+        extractor = T1Extractor(self.config)
+        if self.config.printed_output is not None:
+            printed = extractor.extract_printed(slides, signature, analyze=True)
+            payload = json.dumps(printed, ensure_ascii=False, indent=2).encode()
+            self.config.printed_output.write_bytes(payload)
+            signature["printed_sha256"] = hashlib.sha256(payload).hexdigest()
+        else:
+            slides = extractor.extract_batch(slides)
 
         # Stage 3: 결과 저장
         print("\n" + "-"*70)
@@ -1139,6 +1355,7 @@ class TextualizationPipeline:
 
         result = {
             "metadata": {
+                **signature,
                 "slides_dir":      str(self.config.slides_dir),
                 "processing_time": total_time,
                 "total_scenes":    len(slides),
@@ -1164,6 +1381,8 @@ class TextualizationPipeline:
                     "timestamp":           s["timestamp"],
                     "timestamp_formatted": s["timestamp_formatted"],
                     "image_path":          s["image_path"],
+                    "print_source_sec":    s.get("print_source_sec", s["timestamp"]),
+                    "base_ink":            s.get("base_ink", "not_applicable"),
                     "title":               s["title"],
                     "t1":                  s["t1"],
                     "t1_structure":        s["t1_structure"],
@@ -1222,6 +1441,8 @@ def main():
                         help=f"결과 저장 디렉토리 (default: {DEFAULT_OUTPUT_DIR})")
     parser.add_argument("--retries", type=int, default=3,
                         help="Gemini API 재시도 횟수 (default: 3)")
+    parser.add_argument("--print-only", action="store_true",
+                        help="기준 화면에서 인쇄 문자만 별도로 추출해 printed.json 생성")
 
     args = parser.parse_args()
 
@@ -1235,6 +1456,16 @@ def main():
         print(f"❌ Slides folder not found: {config.slides_dir}")
         return
 
+    if args.print_only:
+        target = config.output_dir / "printed.json"
+        if target.exists():
+            raise FileExistsError(target)
+        slides = SlideLoader(config.slides_dir).load()
+        if not slides:
+            raise ValueError(f"No base frames found in {config.slides_dir}")
+        printed = T1Extractor(config).extract_printed(slides, extraction_signature(config, slides))
+        target.write_text(json.dumps(printed, ensure_ascii=False, indent=2), encoding="utf-8")
+        return
     TextualizationPipeline(config).run()
 
 

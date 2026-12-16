@@ -16,12 +16,21 @@ fusion.py — 멀티모달 강의 데이터 통합
 """
 
 import json
+import hashlib
+import math
 import re
 import argparse
 import time
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Optional
+
+if __package__:
+    from .ink_before_speech import PRECISE as PRECISE_ONSET_METHODS
+    from .ink_growth import growth_during
+else:  # Direct CLI invocation.
+    from ink_before_speech import PRECISE as PRECISE_ONSET_METHODS
+    from ink_growth import growth_during
 
 
 # ============================================================================
@@ -71,8 +80,7 @@ class Config:
 
     # 시간 윈도우
     TIME_WINDOW_SEC:          float = 20.0  # 강조 합산용 annotation ↔ audio 매칭
-    DEICTIC_WINDOW_BEFORE_SEC: float = 5.0  # 지시어 발화 기준 이전
-    DEICTIC_WINDOW_AFTER_SEC:  float = 2.0  # 지시어 발화 기준 이후
+    DEICTIC_WINDOW_BEFORE_SEC: float = 5.0  # Only explicitly named prior observations.
 
     # 키워드 필터
     MIN_KEYWORD_LEN: int = 2
@@ -138,10 +146,34 @@ ANNOT_CONFIDENCE_MULT: dict[str, float] = {
     "low":    0.4,
 }
 
-# 지시어 패턴
-DEICTIC_PATTERNS = re.compile(
-    r'(?<!\w)(이것|이거|이것들|이게|저것|저거|저게|여기|저기|이쪽|저쪽|이 부분|저 부분|이 내용|이 개념)(?!\w)'
+ANNOTATION_PROVENANCE_FIELDS = (
+    "printed_binding",
+    "graph_annotation_id", "before_snapshot_path", "before_snapshot_timestamp_sec",
+    "ink_growth_method", "ink_growth_intervals_sec", "ink_outline_shape",
+    "forward_track_ids", "forward_group_fragments", "group_review_basis", "reviewed_ink_group",
+    "screen_link","source_interval_review",
+    "ink_onset_lo", "ink_onset_hi", "ink_onset_method", "ink_origin_x", "ink_origin_y",
+    "annotation_id", "evidence_event_id", "evidence_identity_basis",
+    "annotation_bbox", "target_bbox", "record_ids", "pixel_records", "track_ids",
+    "first_seen_timestamp_sec", "source_snapshot_path", "source_snapshot_timestamp_sec",
+    "source_annot_index", "source_annotation_index", "source_event_timestamp_sec", "source_annotation_path",
+    "timing_basis", "transcript_source", "speech_interpretation", "speech_alignment",
+    "writing_observation_range_sec", "score_contribution", "evidence_event_score",
+    "evidence_event_observation_count", "evidence_scoring_method",
 )
+
+# Mention detection does not imply that the speaker is pointing at ink.
+DEIXIS_POLICY = "onset_or_named_observation_v2"
+_REFERENT_NOUN = r"행렬|그래프|화살표|그림|도표|수식|부분|내용|개념|코드|키워드|주소|영역|공간|변수|함수|도형|열|행|식|값|선|점|칸|표"
+_PARTICLES = r"(?:에서부터|에다가|다가|에서도|에서|으로|부터|까지|에는|서는|처럼|다|만|를|을|에|로|서|는|은|도|와|과|가|이)*"
+DEICTIC_PATTERNS = re.compile(
+    r"(?<!\w)(?:(?P<manner>[이그저요고조]렇게(?:까지|만|도|요)?|[이그저요]런\s+식으로|"
+    r"[이그저]와\s*같이|[이그저]처럼|[이그저요]만큼|like (?:this|that)|in (?:this|that) way)"
+    r"|[이그저]\s+중(?:에서|에)|[이그저요]만한"
+    r"|[이그저요](?:와|랑|하고)(?=\s+(?:요기|여기|거기|저기|[이그저요]거))"
+    rf"|(?:[이그저요]\s+(?:(?P<noun>{_REFERENT_NOUN})|[A-Za-z_][A-Za-z_0-9]*)|[이그저요](?:것들?|거|게|건|걸|쪽)|여기|거기|저기|요기|얘|쟤|걔){_PARTICLES}"
+    r"|[이그저]런|in this case|(?:this|that|these|those)\s+(?P<en_noun>rows?|columns?|matri(?:x|ces)|arrows?|graphs?|equations?|lines?|figures?)"
+    r"|here|this one|that one)(?!\w)", re.I)
 
 # ============================================================================
 #  점수 계산 함수
@@ -174,19 +206,18 @@ def score_slide_text_repeat(emphasized_keywords: list[dict], cfg: Config) -> flo
     return round(total, 3)
 
 
+def _annotation_score(ann: dict) -> float:
+    ann_type = (ann.get("type") or "other").lower()
+    if ann_type == "handwritten_text" and not ann.get("handwritten_content"):
+        return 0.0
+    type_w = ANNOT_TYPE_WEIGHTS.get(ann_type, ANNOT_TYPE_WEIGHTS["other"])
+    conf = (ann.get("confidence") or "low").lower()
+    return round(type_w * ANNOT_CONFIDENCE_MULT.get(conf, ANNOT_CONFIDENCE_MULT["low"]), 3)
+
+
 def score_annotation_emphasis(annotations: list[dict]) -> float:
-    """annotation 배열 → annotation 강조 점수."""
-    total = 0.0
-    for ann in annotations:
-        ann_type = (ann.get("type") or "other").lower()
-        # handwritten_text는 내용이 인식된 경우만
-        if ann_type == "handwritten_text" and not ann.get("handwritten_content"):
-            continue
-        type_w = ANNOT_TYPE_WEIGHTS.get(ann_type, ANNOT_TYPE_WEIGHTS["other"])
-        conf   = (ann.get("confidence") or "low").lower()
-        conf_m = ANNOT_CONFIDENCE_MULT.get(conf, ANNOT_CONFIDENCE_MULT["low"])
-        total += type_w * conf_m
-    return round(total, 3)
+    """Count each evidence event once, retaining the strongest observation."""
+    return round(sum(a["score_contribution"] for a in annotate_evidence_scores(annotations)), 3)
 
 
 def score_audio_emphasis(contexts: list[dict], cfg: Config) -> dict:
@@ -401,6 +432,107 @@ def build_emphasized_keywords(
 #  annotation 인덱싱
 # ============================================================================
 
+def finite_annotation_time(value) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+        return number if math.isfinite(number) and number >= 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def annotation_record_ids(annotation: dict) -> list[str]:
+    ids = annotation.get("record_ids")
+    if not isinstance(ids, list) or not ids:
+        ids = [r.get("record_id") for r in annotation.get("pixel_records", []) or []
+               if isinstance(r, dict)]
+    return sorted({rid for rid in ids if isinstance(rid, str) and rid})
+
+
+def _provenance_id(prefix: str, data: dict) -> str:
+    payload = json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return f"{prefix}/{hashlib.sha256(payload.encode('utf-8')).hexdigest()[:24]}"
+
+
+def with_annotation_provenance(ann: dict, source: Optional[dict] = None) -> dict:
+    """Separate snapshot identity from evidence identity; never merge on text alone."""
+    source = source or {}
+    result = dict(ann)
+    for key, source_key in (("source_annot_index", "annot_index"),
+                            ("source_annotation_index", "annotation_index"),
+                            ("source_event_timestamp_sec", "timestamp_sec"),
+                            ("source_annotation_path", "annot_path")):
+        if key not in result and source.get(source_key) is not None:
+            result[key] = source[source_key]
+    scope = ann.get("source_slide_number", source.get("slide_number", ann.get("slide_id")))
+    identity = {key: ann.get(key) for key in
+                ("type", "target_content", "handwritten_content", "annotation_bbox")}
+    identity["slide"] = scope
+    records = annotation_record_ids(ann)
+    raw_tracks = ann.get("track_ids")
+    tracks = sorted({t for t in raw_tracks if isinstance(t, str) and t}) if isinstance(raw_tracks, list) else []
+    if records:
+        result["record_ids"] = records
+        identity["record_ids"] = records
+        basis = "record_ids_and_annotation"
+    elif tracks:
+        identity["track_ids"] = tracks
+        basis = "track_ids_and_annotation"
+    elif ann.get("annotation_id"):
+        identity = {"slide": scope, "annotation_id": ann["annotation_id"]}
+        basis = "annotation_id"
+    else:
+        basis = "observation_only"
+
+    if not result.get("annotation_id"):
+        observation = {**identity, **{key: result.get(key) for key in (
+            "timestamp_sec", "first_seen_timestamp_sec", "source_snapshot_path",
+            "source_snapshot_timestamp_sec", "source_annot_index",
+            "source_annotation_index", "source_event_timestamp_sec", "source_annotation_path",
+        )}}
+        if basis == "observation_only":
+            observation["scene_id"] = result.get("scene_id")
+        result["annotation_id"] = _provenance_id("annotation_observation", observation)
+    if not result.get("evidence_event_id"):
+        # No lifecycle/explicit ID means there is no evidence for cross-observation dedup.
+        if basis != "observation_only":
+            result["evidence_event_id"] = _provenance_id("annotation_event", identity)
+        else:
+            result["evidence_event_id"] = result["annotation_id"]
+    else:
+        basis = "provided_evidence_event_id"
+    result.setdefault("evidence_identity_basis", basis)
+    return result
+
+
+def annotate_evidence_scores(annotations: list[dict]) -> list[dict]:
+    result = []
+    for index, ann in enumerate(annotations):
+        source = {"annotation_index": index} if not (
+            ann.get("annotation_id") or annotation_record_ids(ann) or ann.get("track_ids")
+        ) else None
+        result.append(with_annotation_provenance(ann, source))
+    groups: dict[tuple, list[int]] = {}
+    for index, ann in enumerate(result):
+        ann["score"] = finite_annotation_time(ann.get("score", _annotation_score(ann))) or 0.0
+        key = (ann.get("slide_id", ann.get("source_slide_number")), ann["evidence_event_id"])
+        if ann["evidence_identity_basis"] == "observation_only":
+            key = ("unproven", index)
+        groups.setdefault(key, []).append(index)
+    for indices in groups.values():
+        winner = min(indices, key=lambda i: (-result[i]["score"], result[i]["annotation_id"]))
+        score = result[winner]["score"]
+        for index in indices:
+            result[index].update(
+                score_contribution=score if index == winner else 0.0,
+                evidence_event_score=score,
+                evidence_event_observation_count=len(indices),
+                evidence_scoring_method="max_per_evidence_event",
+            )
+    return result
+
+
 def build_annotation_index(annotation_data: list[dict]) -> dict[int, list[dict]]:
     """
     logical slide_number → annotation 이벤트 리스트 인덱스.
@@ -422,9 +554,9 @@ def _annotation_timestamp(event: dict, ann: Optional[dict] = None) -> Optional[f
     if ann:
         for key in ("first_seen_timestamp_sec", "timestamp_sec"):
             if ann.get(key) is not None:
-                return float(ann[key])
+                return finite_annotation_time(ann[key])
     if event.get("timestamp_sec") is not None:
-        return float(event["timestamp_sec"])
+        return finite_annotation_time(event["timestamp_sec"])
     return None
 
 
@@ -434,26 +566,25 @@ def filter_annotation_events_for_scene(
     end_sec: Optional[float],
 ) -> list[dict]:
     """논리 슬라이드에 묶인 annotation 중 현재 scene 시간대의 이벤트만 남긴다."""
-    if start_sec is None or end_sec is None:
+    start, end = finite_annotation_time(start_sec), finite_annotation_time(end_sec)
+    if start is None or end is None or end < start:
         return copy_annotation_events(events)
 
-    start = float(start_sec)
-    end = float(end_sec)
     filtered: list[dict] = []
     for event in events:
         event_ts = _annotation_timestamp(event)
         anns = event.get("annotations")
         if isinstance(anns, list):
             kept_annotations = []
-            for ann in anns:
+            for index, ann in enumerate(anns):
                 ann_ts = _annotation_timestamp(event, ann)
                 if ann_ts is None or start <= ann_ts <= end:
-                    kept_annotations.append(ann)
-            if kept_annotations:
+                    kept_annotations.append({"source_annotation_index": index, **ann})
+            if kept_annotations or event_ts is None or start <= event_ts <= end:
                 event_copy = json.loads(json.dumps(event))
                 event_copy["annotations"] = kept_annotations
                 filtered.append(event_copy)
-                continue
+            continue
         if event_ts is None or start <= event_ts <= end:
             filtered.append(json.loads(json.dumps(event)))
     return filtered
@@ -465,17 +596,17 @@ def flatten_annotations_for_slide(events: list[dict]) -> list[dict]:
     """
     result = []
     for event in events:
-        event_ts = event.get("timestamp_sec")
-        for ann in event.get("annotations", []):
-            ann_ts = (
-                ann.get("first_seen_timestamp_sec")
-                if ann.get("first_seen_timestamp_sec") is not None
-                else ann.get("timestamp_sec")
-            )
-            result.append({
+        for index, ann in enumerate(event.get("annotations", [])):
+            record = with_annotation_provenance({
                 **ann,
-                "timestamp_sec": ann_ts if ann_ts is not None else event_ts,
-            })
+                "source_slide_number": event.get("slide_number", event.get("source_slide_number", ann.get("source_slide_number"))),
+                "timestamp_sec": _annotation_timestamp(event, ann),
+            }, {**event, "annotation_index": index})
+            # The shared pixel track can start with the text, before the
+            # surrounding shape exists. Keep its raw ID and capture metadata.
+            if ann.get("ink_outline_shape") and ann.get("ink_onset_method") == "nested_ink_growth_v1":
+                record["timestamp_sec"] = ann["source_snapshot_timestamp_sec"]
+            result.append(record)
     return result
 
 
@@ -571,41 +702,142 @@ def build_annotation_highlights_summary(annotations: list[dict]) -> str:
 #  지시어 매칭
 # ============================================================================
 
+def _names_mark(text, label, mentions):
+    """Independent lexical cue, not a word copied from a VLM's speech interpretation."""
+    if len(mentions) != 1 or not isinstance(label, str) or len(label.strip()) < 2 or not re.search(r"[^\W\d_]", label):
+        return False
+    if re.fullmatch(_REFERENT_NOUN, label.strip()) or DEICTIC_PATTERNS.fullmatch(label.strip()):
+        return False
+    name = r"\s+".join(map(re.escape, label.split()))
+    # A noun elsewhere in a long utterance need not be what its pronoun refers to.
+    lead = r"(?:여기|거기|저기|요기|이|그|저|이쪽|그쪽|this|that|here)\s+"
+    return bool(re.match(lead + name + _PARTICLES + r"(?!\w)", text[mentions[0].start():], re.I))
+
+
 def find_deictic_target(
     seg_start: float,
     seg_text: str,
     slide_annotations: list[dict],
     cfg: Config,
+    seg_end: Optional[float] = None,
+    *,
+    competing_intervals=(),
+    mentions=None,
 ) -> Optional[dict]:
-    """
-    segment 텍스트에 지시어가 있으면, 발화 시점 기준 윈도우 내 annotation 중
-    가장 가까운 것을 지시 대상으로 반환.
-    """
-    if not DEICTIC_PATTERNS.search(seg_text):
+    """Find supported candidate marks, never choose a referent by distance to a snapshot."""
+    if mentions is None:
+        mentions = list(DEICTIC_PATTERNS.finditer(seg_text))
+    if not mentions or not slide_annotations:
         return None
-    if not slide_annotations:
+    seg_start = finite_annotation_time(seg_start)
+    end = finite_annotation_time(seg_end)
+    if seg_start is None or end is None or end <= seg_start:
         return None
-
     t_low = seg_start - cfg.DEICTIC_WINDOW_BEFORE_SEC
-    t_high = seg_start + cfg.DEICTIC_WINDOW_AFTER_SEC
+    typed = [m for m in mentions if m['noun'] or m['en_noun']]
+    noun = (typed[0]['noun'] or typed[0]['en_noun']) if len(typed) == 1 else None
+    noun_pattern = re.compile(r"(?<![\w])" + re.escape(noun) + _PARTICLES + r"(?!\w)", re.I) if noun else None
 
-    candidates = [
-        ann for ann in slide_annotations
-        if ann.get("timestamp_sec") is not None
-        and t_low <= ann["timestamp_sec"] <= t_high
-    ]
+    candidates = []
+    for ann in slide_annotations:
+        observed = finite_annotation_time(ann.get("timestamp_sec"))
+        if observed is None:
+            continue
+        lo = finite_annotation_time(ann.get("ink_onset_lo"))
+        hi = finite_annotation_time(ann.get("ink_onset_hi"))
+        bounded = lo is not None and hi is not None and lo < hi
+        precise = bounded and ann.get("ink_onset_method") in PRECISE_ONSET_METHODS and hi-lo <= .500001
+        if bounded and lo >= end:
+            continue
+        new_stroke = bool(precise and seg_start <= lo < hi < end
+                          and not any(a < hi and lo < b for a, b in competing_intervals))
+        growth = growth_during(ann, seg_start, end, competing_intervals)
+        # A sampled image later than the utterance can show an earlier stroke.
+        # Conversely, a sample taken during speech can show old ink.
+        prior_at = max((t for t in (observed, hi if precise else None)
+                        if t is not None and t_low <= t < seg_start), default=None)
+        if not (new_stroke or growth) and prior_at is None and not seg_start <= observed < end:
+            continue
+        labels = [s for s in (ann.get("handwritten_content"), ann.get("target_content")) if s]
+        named = any(_names_mark(seg_text, s, mentions) for s in labels)
+        if new_stroke:
+            basis, evidence_time = "onset_during_utterance", hi
+        elif growth:
+            basis, evidence_time = "growth_during_utterance", growth[1]
+        elif named and prior_at is not None and (not bounded or hi < seg_start):
+            basis, evidence_time = "previous_mark_explicitly_named", prior_at
+        elif named and seg_start <= observed < end:
+            basis, evidence_time = "named_observation_only", observed
+        else:
+            continue
+        ann = with_annotation_provenance(ann)
+        candidates.append({
+            "annotation_id": ann["annotation_id"],
+            "evidence_event_id": ann["evidence_event_id"],
+            "record_ids": annotation_record_ids(ann),
+            "target_content": ann.get("target_content"),
+            "handwritten_content": ann.get("handwritten_content"),
+            "annotation_type": ann.get("type"),
+            "bbox": ann.get("target_bbox") or ann.get("annotation_bbox") or ann.get("bbox"),
+            "timestamp_sec": observed,
+            "confidence": ann.get("confidence"),
+            "confidence_basis": "annotation_detection_not_reference_resolution",
+            "match_method": basis,
+            "evidence_time_sec": evidence_time,
+            "ink_onset_lo": lo, "ink_onset_hi": hi, "ink_onset_method": ann.get("ink_onset_method"),
+            "lexical_support": ("explicit_name" if named else "referent_type" if noun_pattern and
+                                any(noun_pattern.search(label) for label in labels) else None),
+            "semantic_alignment": "unverified",
+            "offset_from_segment_start_sec": round(observed - seg_start, 6),
+            "new_stroke_during_speech": new_stroke,
+            **({"observed_growth_interval_sec": growth} if growth else {}),
+        })
     if not candidates:
         return None
 
-    closest = min(candidates, key=lambda a: abs(a["timestamp_sec"] - seg_start))
-
-    return {
-        "target_content": closest.get("target_content"),
-        "annotation_type": closest.get("type"),
-        "bbox": closest.get("target_bbox") or closest.get("annotation_bbox"),
-        "timestamp_sec": closest.get("timestamp_sec"),
-        "confidence": closest.get("confidence"),
+    support_order = {"explicit_name": 0, "referent_type": 1, None: 2}
+    candidates.sort(key=lambda a: (support_order[a["lexical_support"]], not a["new_stroke_during_speech"],
+                                   a["evidence_time_sec"], a["annotation_id"]))
+    target = {
+        "policy": ("onset_growth_or_named_observation_v3" if any(c.get("observed_growth_interval_sec")
+                   for c in candidates) else DEIXIS_POLICY),
+        "semantic_alignment": "unverified",
+        "reference_scope": "utterance_not_word",
+        "manner_only": all(m["manner"] for m in mentions),
+        "resolution_status": "candidate" if len(candidates) == 1 else "ambiguous",
+        "candidate_count": len(candidates),
+        "candidates": candidates,
+        "mentions": [m.group() for m in mentions],
     }
+    if noun_pattern:
+        matching = [c for c in candidates if any(noun_pattern.search(label) for label in
+                    (c["target_content"], c["handwritten_content"]) if label)]
+        if len(matching) == 1 and matching[0]["new_stroke_during_speech"] and matching[0]["bbox"]:
+            c = matching[0]
+            target["resolution_status"] = "inferred"
+            target["grounded_referent"] = dict(mention=typed[0].group(), target_content=c["target_content"] or c["handwritten_content"],
+                annotation_id=c["annotation_id"], bbox=c["bbox"], basis="unique_typed_target_and_new_stroke", status="inferred")
+    return target
+
+
+def annotate_scene_deixis(scene, cfg):
+    segments = [seg for context in scene.get("contexts", []) for seg in context["segments"]]
+    if __package__:
+        from . import contextual_deixis
+    else:
+        import contextual_deixis
+    previous = {s["segment_id"]:ref for s in segments if s.get("segment_id")
+                and (ref := (s.get("deictic_target") or {}).get("grounded_referent"))
+                and ref.get("basis")==contextual_deixis.BASIS}
+    intervals = [(s, finite_annotation_time(s["start"]), finite_annotation_time(s["end"])) for s in segments]
+    for seg, start, end in intervals:
+        mentions = list(DEICTIC_PATTERNS.finditer(seg["text"]))
+        seg["deictic_mentions"] = [m.group() for m in mentions]
+        overlaps = [(a,b) for other,a,b in intervals if other is not seg and a is not None and b is not None
+                    and start is not None and end is not None and a < b and a < end and start < b] if mentions else []
+        seg["deictic_target"] = find_deictic_target(start, seg["text"], scene.get("annotations_summary", []),
+                                                   cfg, end, competing_intervals=overlaps, mentions=mentions)
+    contextual_deixis.restore(scene, previous)
 
 
 # ============================================================================
@@ -690,7 +922,7 @@ def run_fusion(cfg: Config) -> dict:
             au_slide.get("start_sec") if au_slide else None,
             au_slide.get("end_sec") if au_slide else None,
         )
-        flat_annots    = flatten_annotations_for_slide(annot_events)
+        flat_annots    = annotate_evidence_scores(flatten_annotations_for_slide(annot_events))
         annot_ts_list  = [a["timestamp_sec"] for a in flat_annots if a.get("timestamp_sec")]
         slide_summary  = extract_slide_summary(annot_events)
 
@@ -717,6 +949,8 @@ def run_fusion(cfg: Config) -> dict:
 
         annot_kws: list[str] = []
         for ann in flat_annots:
+            if ann["score_contribution"] <= 0:
+                continue
             tc = ann.get("target_content", "")
             if tc:
                 annot_kws.extend(extract_keywords_from_text(tc, cfg.STOPWORDS, cfg.MIN_KEYWORD_LEN))
@@ -754,17 +988,14 @@ def run_fusion(cfg: Config) -> dict:
                 fused_segs = []
                 for seg in ctx.get("segments", []):
                     seg_audio_emphasis = seg.get("audio_emphasis") or audio_emphasis
-                    deictic_target = find_deictic_target(
-                        seg["start"], seg["text"], flat_annots, cfg
-                    )
                     fused_segs.append({
                         "segment_id":     f"segment/{_seg_idx:04d}",
                         "start":          seg["start"],
                         "end":            seg["end"],
                         "text":           seg["text"],
-                        "stressed":       stressed,  # context 단위 플래그를 segment에 상속
+                        "stressed":       seg.get("stressed", stressed),
+                        "audio_scope":    seg.get("audio_scope", "context"),
                         "audio_emphasis": seg_audio_emphasis,
-                        "deictic_target": deictic_target,
                     })
                     _seg_idx += 1
 
@@ -782,20 +1013,15 @@ def run_fusion(cfg: Config) -> dict:
         # ── annotation 요약 ──────────────────────────────────────────────────
         annotations_summary = []
         for ann in flat_annots:
-            ann_type = (ann.get("type") or "other").lower()
-            if ann_type == "handwritten_text" and not ann.get("handwritten_content"):
-                continue
-            type_w = ANNOT_TYPE_WEIGHTS.get(ann_type, ANNOT_TYPE_WEIGHTS["other"])
-            conf   = (ann.get("confidence") or "low").lower()
-            conf_m = ANNOT_CONFIDENCE_MULT.get(conf, ANNOT_CONFIDENCE_MULT["low"])
             annotations_summary.append({
                 "type":            ann.get("type"),
                 "target_content":  ann.get("target_content"),
                 "handwritten_content": ann.get("handwritten_content"),
-                "score":           round(type_w * conf_m, 3),
+                "score":           ann["score"],
                 "confidence":      ann.get("confidence"),
                 "timestamp_sec":   ann.get("timestamp_sec"),
                 "bbox":            ann.get("target_bbox") or ann.get("annotation_bbox"),
+                **{key: ann[key] for key in ANNOTATION_PROVENANCE_FIELDS if key in ann},
             })
         annotation_highlights_summary = build_annotation_highlights_summary(annotations_summary)
 
@@ -895,6 +1121,8 @@ def run_fusion(cfg: Config) -> dict:
             "slide_visit_order": cl_slide.get("slide_visit_order", 1),
             "slide_is_revisit": cl_slide.get("slide_is_revisit", False),
             "representative_scene_number": cl_slide.get("representative_scene_number", slide_num),
+            "text_source": cl_slide.get("text_source"),
+            "base_ink": cl_slide.get("base_ink", "uncertain"),
             "title":        cl_slide.get("title", ""),
             "slide_text":   cl_slide.get("t1", ""),
             "t1_structure": cl_slide.get("t1_structure", ""),
@@ -912,6 +1140,7 @@ def run_fusion(cfg: Config) -> dict:
             "contexts":            fused_contexts,
         }
 
+        annotate_scene_deixis(fused_scene, cfg)
         fused_scenes.append(fused_scene)
         print(f"  scene_{scene_label:03d} / {slide_id} | role={cl_slide.get('role'):12s} | "
               f"total={scene_emphasis_score['total']:.2f} "
@@ -932,6 +1161,12 @@ def run_fusion(cfg: Config) -> dict:
     output = {
         "metadata": {
             "total_scenes": len(fused_scenes),
+            "transcript_source": audio_data.get("transcript_source", "unknown"),
+            "audio_scope": audio_data.get("audio_scope", "unknown"),
+            "slide_extraction": {key: value for key, value in classified_data.get("metadata", {}).items()
+                                 if key in ("source_policy", "base_sha256", "capture_sha256", "withheld_print",
+                                            "prompt_sha256", "model", "provider", "language")},
+            "deixis_policy": DEIXIS_POLICY,
             "total_slides": logical_slide_count,
             "source_files": {
                 "audio":      str(cfg.audio_path),
@@ -948,7 +1183,6 @@ def run_fusion(cfg: Config) -> dict:
                 "AUDIO_IMPORTANCE_MAX":        cfg.AUDIO_IMPORTANCE_MAX,
                 "TIME_WINDOW_SEC":            cfg.TIME_WINDOW_SEC,
                 "DEICTIC_WINDOW_BEFORE_SEC":  cfg.DEICTIC_WINDOW_BEFORE_SEC,
-                "DEICTIC_WINDOW_AFTER_SEC":   cfg.DEICTIC_WINDOW_AFTER_SEC,
             },
         },
         "slides": fused_slides,

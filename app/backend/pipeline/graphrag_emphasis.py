@@ -16,7 +16,9 @@ GraphLec 멀티모달 강조 신호를 GraphRAGEntity에 boost 가중치로 저�
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -77,25 +79,30 @@ def _parse_json_list(value: Any) -> list[str]:
 
 # ── Step 1 ───────────────────────────────────────────────────────────────────
 
-def _build_slide_keyword_map(fused: dict[str, Any]) -> dict[str, list[tuple[str, float]]]:
-    """slide_id -> [(keyword_norm, slide_text_score)]"""
-    result: dict[str, list[tuple[str, float]]] = {}
-    for slide in fused.get("scenes") or []:
+def _slide_signal_map(fused: dict[str, Any], *, visual: bool) -> dict[str, list[tuple[str, float]]]:
+    # The same slide can be revisited. Preserve each term once at its strongest value,
+    # including on older files which only contain per-scene records.
+    scores: dict[str, dict[str, float]] = {}
+    for slide in [*(fused.get("slides") or []), *(fused.get("scenes") or [])]:
         sid = str(slide.get("slide_id") or "").strip()
         if not sid:
             continue
-        kws: list[tuple[str, float]] = []
         for kw in slide.get("emphasized_keywords") or []:
-            text = (kw.get("keyword") or kw.get("text") or kw.get("name") or "").strip()
+            text = _norm(kw.get("keyword") or kw.get("text") or kw.get("name"))
             if not text:
                 continue
-            score = _kw_text_score(kw)
-            if score <= 0:
+            try:
+                score = float(kw.get("visual_score") or 0) if visual else _kw_text_score(kw)
+            except (TypeError, ValueError):
                 continue
-            kws.append((_norm(text), score))
-        if kws:
-            result[sid] = kws
-    return result
+            if score > 0 and math.isfinite(score):
+                terms = scores.setdefault(sid, {})
+                terms[text] = max(score, terms.get(text, 0.0))
+    return {sid: list(terms.items()) for sid, terms in scores.items()}
+
+
+def _build_slide_keyword_map(fused: dict[str, Any]) -> dict[str, list[tuple[str, float]]]:
+    return _slide_signal_map(fused, visual=False)
 
 
 def compute_keyword_match(
@@ -133,7 +140,7 @@ def compute_keyword_match(
             for kw_norm, ks in slide_kw_map.get(sid, []):
                 if not kw_norm:
                     continue
-                if kw_norm in title_norm or kw_norm in desc_norm or title_norm in kw_norm:
+                if kw_norm in title_norm or kw_norm in desc_norm or (title_norm and title_norm in kw_norm):
                     kw_total += ks
                     matched_kws.add(kw_norm)
 
@@ -164,27 +171,7 @@ def compute_keyword_match(
 # ── Step 2a ──────────────────────────────────────────────────────────────────
 
 def _build_slide_visual_kw_map(fused: dict[str, Any]) -> dict[str, list[tuple[str, float]]]:
-    """slide_id -> [(keyword_norm, visual_score)]  — visual_score > 0 인 항목만"""
-    result: dict[str, list[tuple[str, float]]] = {}
-    for slide in fused.get("scenes") or []:
-        sid = str(slide.get("slide_id") or "").strip()
-        if not sid:
-            continue
-        kws: list[tuple[str, float]] = []
-        for kw in slide.get("emphasized_keywords") or []:
-            text = (kw.get("keyword") or kw.get("text") or kw.get("name") or "").strip()
-            if not text:
-                continue
-            try:
-                vs = float(kw.get("visual_score") or 0)
-            except (TypeError, ValueError):
-                vs = 0.0
-            if vs <= 0:
-                continue
-            kws.append((_norm(text), vs))
-        if kws:
-            result[sid] = kws
-    return result
+    return _slide_signal_map(fused, visual=True)
 
 
 def compute_visual_match(
@@ -220,7 +207,7 @@ def compute_visual_match(
         matched_kws: set[str] = set()
         for sid in slide_ids:
             for kw_norm, vs in slide_kw_map.get(sid, []):
-                if kw_norm in title_norm or kw_norm in desc_norm or title_norm in kw_norm:
+                if kw_norm in title_norm or kw_norm in desc_norm or (title_norm and title_norm in kw_norm):
                     visual_total += vs
                     matched_kws.add(kw_norm)
 
@@ -250,6 +237,129 @@ def compute_visual_match(
 
 # ── Step 2b ──────────────────────────────────────────────────────────────────
 
+def _annotation_ids(value: Any) -> list[str]:
+    """Read native or JSON-encoded provenance IDs without inventing null IDs."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            value = [value]
+    if not isinstance(value, (list, tuple)):
+        value = [value]
+    return sorted({str(item).strip() for item in value
+                   if isinstance(item, (str, int)) and not isinstance(item, bool)
+                   and str(item).strip()})
+
+
+def _annotation_time(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def _annotation_event_key(rec: dict[str, Any]) -> tuple[str, str]:
+    """Prefer source event/ink identity; never deduplicate by content alone."""
+    observed = rec["first_seen_timestamp_sec"]
+    if observed is None:
+        observed = rec["timestamp_sec"]
+    if rec["source_event_id"]:
+        return rec["source_event_id"], rec["evidence_identity_basis"] or "event_id"
+    elif rec["record_ids"]:
+        basis, identity = "record_ids_and_time", [rec["record_ids"], observed]
+    elif rec["source_annotation_id"]:
+        basis, identity = "source_annotation_id_and_time", [rec["source_annotation_id"], observed]
+    elif rec["annotation_id"]:
+        basis, identity = "annotation_id_and_time", [rec["annotation_id"], observed]
+    else:
+        # Legacy input without IDs can only be identified by its local observation.
+        basis, identity = "local_observation", [
+            rec["scene_id"], observed, rec["type"], rec["target"], rec["handwritten"],
+        ]
+    key = json.dumps([rec["slide_id"], basis, identity], ensure_ascii=False, sort_keys=True)
+    return "annotation_event/" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:24], basis
+
+
+def _build_annotation_event_map(
+    records: list[dict[str, Any]],
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Keep scene/time observations while grouping repeated evidence of one event."""
+    slides: dict[str, dict[str, dict[str, Any]]] = {}
+    for rec in records:
+        sid = str(rec.get("slide_id") or "").strip()
+        if not sid:
+            continue
+        score = _annotation_time(rec.get("score")) or 0.0
+        observation = {
+            "slide_id": sid,
+            "scene_id": str(rec.get("scene_id") or ""),
+            "annotation_id": str(rec.get("annotation_id") or ""),
+            "source_annotation_id": str(rec.get("source_annotation_id") or ""),
+            "source_event_id": str(rec.get("evidence_event_id") or rec.get("event_id") or ""),
+            "evidence_identity_basis": str(rec.get("evidence_identity_basis") or ""),
+            "record_ids": _annotation_ids(rec.get("record_ids")),
+            "timestamp_sec": _annotation_time(rec.get("timestamp_sec")),
+            "first_seen_timestamp_sec": _annotation_time(rec.get("first_seen_timestamp_sec")),
+            "type": str(rec.get("type") or ""),
+            "target": str(rec.get("target") or ""),
+            "handwritten": str(rec.get("handwritten") or ""),
+            "score": score,
+        }
+        event_id, basis = _annotation_event_key(observation)
+        event = slides.setdefault(sid, {}).setdefault(event_id, {
+            "event_id": event_id, "identity_basis": basis, "slide_id": sid,
+            "observations": {},
+        })
+        # A graph traversal may return the same observation through multiple paths.
+        observation_key = json.dumps(observation, ensure_ascii=False, sort_keys=True)
+        event["observations"][observation_key] = observation
+    return slides
+
+
+def _match_annotation_events(
+    entity: dict[str, Any],
+    slide_events: dict[str, dict[str, dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    title_norm = _norm(entity.get("title"))
+    desc_norm = _norm(entity.get("description"))
+    occurrences = []
+    for sid in sorted(set(_parse_json_list(entity.get("slide_ids")))):
+        for event_id, event in sorted(slide_events.get(sid, {}).items()):
+            matches = []
+            for _, observation in sorted(event["observations"].items()):
+                fields = []
+                for field in ("target", "handwritten"):
+                    norm = _norm(observation[field])
+                    if norm and ((title_norm and (norm in title_norm or title_norm in norm))
+                                 or (desc_norm and norm in desc_norm)):
+                        fields.append(field)
+                if fields:
+                    matches.append({**observation, "matched_fields": fields})
+            if not matches:
+                continue
+            occurrences.append({
+                "event_id": event_id,
+                "evidence_event_id": event_id,
+                "identity_basis": event["identity_basis"],
+                "slide_id": sid,
+                "scene_ids": sorted({m["scene_id"] for m in matches if m["scene_id"]}),
+                "annotation_ids": sorted({m["annotation_id"] for m in matches if m["annotation_id"]}),
+                "source_annotation_ids": sorted({m["source_annotation_id"] for m in matches if m["source_annotation_id"]}),
+                "source_event_ids": sorted({m["source_event_id"] for m in matches if m["source_event_id"]}),
+                "record_ids": sorted({rid for m in matches for rid in m["record_ids"]}),
+                "score": max(m["score"] for m in matches),
+                "evidence_scoring_method": "max_per_evidence_event",
+                "match_method": "normalized_text_overlap",
+                "evidence_scope": "annotation_occurrence",
+                "semantic_alignment": "unverified",
+                "observations": matches,
+            })
+    return occurrences
+
+
 def compute_annotation_match(
     session,
     stem: str,
@@ -257,12 +367,23 @@ def compute_annotation_match(
     """
     Step 2b: entity title/description vs AnnotationEmphasis target_content / handwritten_content.
     Scene 노드의 HAS_ANNOTATION 엣지를 통해 해당 강의의 모든 주석을 일괄 조회.
-    Writes emphasis_annotation_match to GraphRAGEntity nodes.
+    Keep the slide-level aggregate, but count each matching event only once.
+    Local evidence is stored as JSON in emphasis_annotation_occurrences; this
+    text heuristic does not verify alignment with a particular speech segment.
     """
     ann_records = session.run(
         """
-        MATCH (sc:Scene {stem: $stem})-[:HAS_ANNOTATION]->(a:AnnotationEmphasis)
+        MATCH (sc:Scene {stem: $stem})-[:HAS_ANNOTATION]->(a:AnnotationEmphasis {stem: $stem})
         RETURN sc.source_slide_id    AS slide_id,
+               sc.id                 AS scene_id,
+               a.id                  AS annotation_id,
+               a.annotation_id       AS source_annotation_id,
+               COALESCE(a.evidence_event_id, a.event_id) AS evidence_event_id,
+               a.evidence_identity_basis AS evidence_identity_basis,
+               a.record_ids          AS record_ids,
+               a.timestamp_sec       AS timestamp_sec,
+               a.first_seen_timestamp_sec AS first_seen_timestamp_sec,
+               a.type                AS type,
                a.target_content      AS target,
                a.handwritten_content AS handwritten,
                a.score               AS score
@@ -270,22 +391,7 @@ def compute_annotation_match(
         stem=stem,
     ).data()
 
-    # slide_id → [(norm_text, score)]
-    slide_ann_map: dict[str, list[tuple[str, float]]] = {}
-    for rec in ann_records:
-        sid = str(rec.get("slide_id") or "").strip()
-        if not sid:
-            continue
-        try:
-            score = float(rec.get("score") or 0)
-        except (TypeError, ValueError):
-            score = 0.0
-        for raw in (rec.get("target"), rec.get("handwritten")):
-            if not raw:
-                continue
-            norm = _norm(raw)
-            if norm:
-                slide_ann_map.setdefault(sid, []).append((norm, score))
+    slide_events = _build_annotation_event_map(ann_records)
 
     entity_records = session.run(
         """
@@ -297,26 +403,30 @@ def compute_annotation_match(
 
     updates: list[dict[str, Any]] = []
     for rec in entity_records:
-        title_norm = _norm(rec.get("title") or "")
-        desc_norm = _norm(rec.get("description") or "")
-        slide_ids = _parse_json_list(rec.get("slide_ids"))
-
-        ann_total = 0.0
-        for sid in slide_ids:
-            for ann_norm, score in slide_ann_map.get(sid, []):
-                if ann_norm in title_norm or title_norm in ann_norm or ann_norm in desc_norm:
-                    ann_total += score
+        occurrences = _match_annotation_events(rec, slide_events)
 
         updates.append({
             "id":               rec["id"],
-            "annotation_match": round(ann_total, 4),
+            "annotation_match": round(sum(item["score"] for item in occurrences), 4),
+            "annotation_occurrences": json.dumps(occurrences, ensure_ascii=False, sort_keys=True, allow_nan=False),
+            "annotation_event_ids": [item["event_id"] for item in occurrences],
+            "annotation_ids": sorted({aid for item in occurrences for aid in item["annotation_ids"]}),
+            "annotation_source_ids": sorted({aid for item in occurrences for aid in item["source_annotation_ids"]}),
+            "annotation_record_ids": sorted({rid for item in occurrences for rid in item["record_ids"]}),
         })
 
     session.run(
         """
         UNWIND $rows AS row
         MATCH (e:GraphRAGEntity {stem: $stem, id: row.id})
-        SET e.emphasis_annotation_match = row.annotation_match
+        SET e.emphasis_annotation_match = row.annotation_match,
+            e.emphasis_annotation_occurrences = row.annotation_occurrences,
+            e.emphasis_annotation_event_ids = row.annotation_event_ids,
+            e.emphasis_annotation_ids = row.annotation_ids,
+            e.emphasis_annotation_source_ids = row.annotation_source_ids,
+            e.emphasis_annotation_record_ids = row.annotation_record_ids,
+            e.emphasis_annotation_evidence_scope = 'slide_text_match',
+            e.emphasis_annotation_semantic_alignment = 'unverified'
         """,
         stem=stem,
         rows=updates,
@@ -337,7 +447,7 @@ def compute_audio_segment_match(
 ) -> dict[str, Any]:
     """
     Step 3: entity와 GRAPHRAG_MENTIONED_IN_SEGMENT로 연결된 Segment 중
-    segment.stressed=true 이거나 그 부모 Context.stressed=true 인 비율을 집계.
+    개별 측정이 있으면 발화의 음향 신호만 사용한다. 이전 자료에만 문맥을 적용한다.
 
     audio_match = stressed_count / max(total_segments, _MIN_SEGMENT_DENOM)
       - _MIN_SEGMENT_DENOM: 세그먼트 수 적은 entity의 비율 팽창 방지
@@ -349,11 +459,12 @@ def compute_audio_segment_match(
         OPTIONAL MATCH (e)-[:GRAPHRAG_MENTIONED_IN_SEGMENT]->(seg:Segment {stem: $stem})
         OPTIONAL MATCH (ctx:Context {stem: $stem})-[:HAS_SEGMENT]->(seg)
         WITH e.id AS id,
-             count(
-               CASE WHEN seg IS NOT NULL AND (seg.stressed = true OR ctx.stressed = true)
-                    THEN 1 ELSE null END
+             count(DISTINCT
+               CASE WHEN seg IS NOT NULL AND (seg.stressed = true OR
+                    (coalesce(seg.audio_scope, 'context') <> 'segment' AND ctx.stressed = true))
+                    THEN seg ELSE null END
              ) AS stressed_count,
-             count(seg) AS total_segments
+             count(DISTINCT seg) AS total_segments
         RETURN id, stressed_count, total_segments
         """,
         stem=stem,
@@ -377,7 +488,9 @@ def compute_audio_segment_match(
         MATCH (e:GraphRAGEntity {stem: $stem, id: row.id})
         SET e.emphasis_audio_match          = row.audio_match,
             e.emphasis_audio_stressed_count = row.stressed_count,
-            e.emphasis_audio_total_segments = row.total_segments
+            e.emphasis_audio_total_segments = row.total_segments,
+            e.emphasis_audio_evidence_scope = 'shared_text_unit',
+            e.emphasis_audio_semantic_alignment = 'unverified'
         """,
         stem=stem,
         rows=updates,
@@ -520,3 +633,22 @@ def compute_relation_boost(
 
     updated = result["updated"] if result else 0
     return {"relation_boost_edges": updated}
+
+
+def compute_graph_emphasis(session, stem: str, fused_path: Path) -> dict[str, Any]:
+    """Run the same four evidence channels before deriving entity and relation weights."""
+    counts = {}
+    if fused_path.is_file():
+        from .fused_to_graphrag_text import BASELINES
+        if json.loads(fused_path.read_bytes()).get("evidence_profile") in BASELINES:
+            return {"skipped_emphasis": "text_only"}
+        counts.update(compute_keyword_match(session, stem, fused_path))
+        counts.update(compute_visual_match(session, stem, fused_path))
+    else:
+        # Legacy graph exports can be loaded without their fused JSON.
+        counts["skipped_slide_signals"] = "missing_fused"
+    counts.update(compute_annotation_match(session, stem))
+    counts.update(compute_audio_segment_match(session, stem))
+    counts.update(compute_final_weight(session, stem))
+    counts.update(compute_relation_boost(session, stem))
+    return counts

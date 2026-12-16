@@ -40,6 +40,7 @@ build/
 .eggs/
 lib/
 !**/requirements.txt
+!app/backend/pipeline/requirements-gesture.txt
 
 # ── 가상환경 ──────────────────────────────────────────────────
 venv/
@@ -60,6 +61,7 @@ graphrag_workspaces/
 # ── React + Vite (Node.js) ────────────────────────────────────
 # 추후 디렉터리 구조 변경하며 중복 등 정리
 !app/frontend/**
+app/frontend/dist-evaluation/
 !**/glob-import/dir/node_modules
 .DS_Store
 .idea
@@ -112,6 +114,7 @@ logs/
 
 # ── QnA ─────────────────────────────────────────────────────
 !query_service/intent_config.json
+outputs/.query-plans/
 
 # ── 평가 ─────────────────────────────────────────────────────
 evaluations/

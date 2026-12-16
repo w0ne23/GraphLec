@@ -18,6 +18,8 @@ Usage:
 """
 
 import os
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import re
 import time
 import cv2
@@ -40,8 +42,9 @@ logging.getLogger("google.ai.generativelanguage").setLevel(logging.WARNING)
 logging.getLogger("google.genai").setLevel(logging.WARNING)
 
 from .config import GEMINI_GENERATIVE_MODEL
+from .screen_targets import LINK_PROMPT
 
-VLM_MODEL = os.getenv("ANNOTATION_VLM_MODEL", GEMINI_GENERATIVE_MODEL)
+VLM_MODEL = os.getenv("ANNOTATION_VLM_MODEL", "gpt-6-luna")
 ANNOTATION_THINKING_BUDGET = int(os.getenv("ANNOTATION_THINKING_BUDGET", "512"))
 
 
@@ -92,6 +95,7 @@ _LEGACY_EVENT_KEYS = (
 
 _LEGACY_REGION_KEYS = ("id", "x", "y", "w", "h")
 _LEGACY_ANNOTATION_KEYS = (
+    "screen_link",
     "id",
     "type",
     "target_type",
@@ -224,6 +228,11 @@ def load_slide_pairs(slides_dir: str) -> list[dict]:
                 if pair["base_path"] is None:
                     pair["base_path"] = full_path
                 pair["original_base_path"] = full_path
+                last_path_by_scene[scene_idx] = full_path
+                continue
+
+            if capture_type == "build":
+                # A printed slide reveal is the baseline for later ink, not an ink event.
                 last_path_by_scene[scene_idx] = full_path
                 continue
 
@@ -589,6 +598,8 @@ def _call_visual_json_model(
     prompt: str,
     image_bytes_list: list[bytes],
     max_output_tokens: int,
+    *,
+    stage: str = "stage3a_annotation_analyzer",
 ) -> str:
     """
     이미지 + 프롬프트를 VLM에 보내 JSON 문자열을 반환한다.
@@ -618,7 +629,11 @@ def _call_visual_json_model(
                 client = OpenAI(api_key=OPENAI_API_KEY)
                 response = client.chat.completions.create(
                     model=model,
-                    messages=[{"role": "user", "content": content}],
+                    messages=([{"role": "system", "content":
+                        "The lecture and raw speech are in English. Preserve all observed printed and handwritten text "
+                        "in its original language. Write semantic interpretations and summaries in English. Do not translate into Korean."}]
+                        if os.getenv("GRAPHLEC_TRANSCRIPT_LANGUAGE", "ko").lower() == "en" else [])
+                        + [{"role": "user", "content": content}],
                     max_completion_tokens=max_output_tokens,
                     response_format={"type": "json_object"},
                 )
@@ -626,7 +641,7 @@ def _call_visual_json_model(
                     from .cost_report import record_model_call
 
                     record_model_call(
-                        stage="stage3a_annotation_analyzer",
+                        stage=stage,
                         provider="openai",
                         model=model,
                         response=response,
@@ -681,7 +696,7 @@ def _call_visual_json_model(
         from .cost_report import record_model_call
 
         record_model_call(
-            stage="stage3a_annotation_analyzer",
+            stage=stage,
             provider="google",
             model=model,
             response=response,
@@ -872,7 +887,7 @@ def analyze_annotation_pair(
     else:
         region_bboxes_str = "  (검출된 필기 영역 없음 — source='slide' 항목만 존재할 수 있음)"
 
-    prompt = ANALYSIS_PROMPT_TEMPLATE.format(region_bboxes_str=region_bboxes_str)
+    prompt = ANALYSIS_PROMPT_TEMPLATE.format(region_bboxes_str=region_bboxes_str) + "\n" + LINK_PROMPT
 
     try:
         with open(base_path, "rb") as f:
@@ -978,7 +993,7 @@ def analyze_slide_change_tracks(
             error="No local change tracks detected",
         )
 
-    prompt = CHANGE_TRACK_ANALYSIS_PROMPT_TEMPLATE.format(change_tracks_json=change_log)
+    prompt = CHANGE_TRACK_ANALYSIS_PROMPT_TEMPLATE.format(change_tracks_json=change_log) + "\n" + LINK_PROMPT
 
     # Content parts 구성: BASE(1장) + FINAL(1장) + 텍스트 프롬프트
     final_annot_path = annot_paths[-1]  # 최종 필기 완성 이미지
@@ -1359,11 +1374,16 @@ def analyze_all(
     output_path: str,
     save_masks: bool = False,
     per_annot_mode: bool = False,
+    transcript_raw_path: Optional[str] = None,
+    analysis_mode: str = "lifecycle",
+    video_path: Optional[str] = None,
+    printed_path: Optional[str] = None,
 ):
     """
     슬라이드 필기 분석 메인 함수.
 
-    per_annot_mode=False (기본): 슬라이드당 1회 API 호출 (change track 통합 분석)
+    analysis_mode=lifecycle: 삭제 전/마지막 대표 화면 + 원시 전사로 분석
+    analysis_mode=legacy: 기존 기본/최종 화면 통합 분석
     per_annot_mode=True:         annot당 1회 API 호출
     """
     from .config import gemini_client
@@ -1372,7 +1392,18 @@ def analyze_all(
 
     cfg   = Config()
     pairs = load_slide_pairs(slides_dir)
+    printed = {}
+    if printed_path and Path(printed_path).is_file() and analysis_mode == "lifecycle" and not per_annot_mode:
+        for scene in json.loads(Path(printed_path).read_bytes())["scenes"]:
+            if scene.get("slide_number") is not None:
+                printed.setdefault(scene["slide_number"], scene.get("t1") or "")
     results = []
+    raw_segments = []
+    if transcript_raw_path:
+        raw_payload = json.loads(Path(transcript_raw_path).read_text(encoding="utf-8"))
+        raw_segments = raw_payload["segments"] if isinstance(raw_payload, dict) else raw_payload
+    if analysis_mode not in ("lifecycle", "legacy"):
+        raise ValueError(f"Unknown annotation analysis mode: {analysis_mode}")
 
     mask_dir = Path(slides_dir) / "diff_masks" if save_masks else None
     if mask_dir:
@@ -1399,7 +1430,17 @@ def analyze_all(
         else:
             log.info(f"[슬라이드 {slide_no}] {len(pair['annot_paths'])}개 annot 분석 시작")
 
-        if per_annot_mode:
+        if analysis_mode == "lifecycle" and not per_annot_mode:
+            from .annotation_lifecycle import analyze_pair
+            workers = max(1, int(os.getenv("GRAPHLEC_ANNOT_WORKERS", "1")))
+            with (ThreadPoolExecutor(workers) if workers > 1 else nullcontext()) as pool:
+                results.extend(analyze_pair(
+                    pair, raw_segments, _call_visual_json_model, _parse_json_safe,
+                    Path(output_path).with_suffix(".audit"), video_path=video_path,
+                    printed_text=printed.get(slide_no, ""), batch_executor=pool,
+                    request_profile={"model": VLM_MODEL, "language": os.getenv("GRAPHLEC_TRANSCRIPT_LANGUAGE", "ko")},
+                ))
+        elif per_annot_mode:
             # ── 기존 방식: annot당 1회 호출 ──
             annot_prev_paths = pair.get("annot_prev_paths", [])
             annot_indices = pair.get("annot_indices", [])
@@ -1435,10 +1476,16 @@ def analyze_all(
             )
             results.extend(track_analysis_results)
 
-    legacy_results = _to_legacy_annotation_schema(results)
+    legacy_results = results if analysis_mode == "lifecycle" and not per_annot_mode else _to_legacy_annotation_schema(results)
 
     with open(output_path, "w", encoding="utf-8") as f:
         json.dump(legacy_results, f, ensure_ascii=False, indent=2)
+
+    from .annotation_lifecycle import METHOD, input_signature
+    manifest = {"analysis_method": METHOD if analysis_mode == "lifecycle" and not per_annot_mode else "legacy",
+                "input_signature": input_signature(slides_dir, transcript_raw_path, "per_annot" if per_annot_mode else analysis_mode, VLM_MODEL, video_path, printed_path),
+                "transcript_raw_path": transcript_raw_path, "model": VLM_MODEL}
+    Path(output_path).with_suffix(".manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     total_annots = sum(len(r.get("annotations", [])) for r in legacy_results)
     log.info(f"\n완료: {len(results)}개 분석, 총 {total_annots}개 annotation 추출 → {output_path}")
@@ -1457,6 +1504,8 @@ if __name__ == "__main__":
                         default=str(DEFAULT_OUTPUT_DIR / "annotation_analysis.json"),
                         help="분석 결과 JSON 경로")
     parser.add_argument("--masks", action="store_true", help="diff 마스크 이미지 저장 (디버그용)")
+    parser.add_argument("--transcript-raw", help="교정 전 전사 JSON")
+    parser.add_argument("--analysis-mode", choices=["lifecycle", "legacy"], default="lifecycle")
     parser.add_argument(
         "--per-annot-mode",
         dest="per_annot_mode",
@@ -1474,4 +1523,6 @@ if __name__ == "__main__":
         args.output,
         save_masks=args.masks,
         per_annot_mode=args.per_annot_mode,
+        transcript_raw_path=args.transcript_raw,
+        analysis_mode=args.analysis_mode,
     )

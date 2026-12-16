@@ -320,12 +320,7 @@ def _get_topic_keywords(
 def _filter_topic_keywords_by_llm(segments: list[dict], candidate_keywords: set[str]) -> set[str]:
     if not candidate_keywords:
         return candidate_keywords
-    try:
-        from google.genai import types
-        from .config import GEMINI_GENERATIVE_MODEL, gemini_client_2
-        from .utils import api_call_with_retry
-    except ImportError:
-        return candidate_keywords
+    from .preprocess_llm import call_preprocess_llm
 
     parts = []
     n = len(segments)
@@ -355,29 +350,8 @@ def _filter_topic_keywords_by_llm(segments: list[dict], candidate_keywords: set[
 ```
 선택한 키워드만 배열에 넣으면 됩니다. 반드시 위 후보 목록에 있던 단어만 포함하세요."""
 
-    def call_api():
-        return gemini_client_2.models.generate_content(
-            model=GEMINI_GENERATIVE_MODEL,
-            contents=[types.Part.from_text(text=prompt)],
-            config=types.GenerateContentConfig(temperature=0.1, max_output_tokens=2048),
-        )
-
     try:
-        from .utils import api_call_with_retry
-        response = api_call_with_retry(call_api)
-        try:
-            from .cost_report import record_model_call
-
-            record_model_call(
-                stage="stage3b_emphasis_keyword",
-                provider="google",
-                model=GEMINI_GENERATIVE_MODEL,
-                response=response,
-                prompt_chars=len(prompt),
-            )
-        except Exception:
-            pass
-        text = (response.text or "").strip()
+        text = call_preprocess_llm(prompt, stage="stage3b_emphasis_keyword")
         if "```json" in text:
             text = text.split("```json")[1].split("```")[0].strip()
         elif "```" in text:
@@ -385,12 +359,10 @@ def _filter_topic_keywords_by_llm(segments: list[dict], candidate_keywords: set[
         data = json.loads(text)
         filtered = [str(k).strip() for k in data.get("keywords", [])]
         result = set(filtered) & candidate_keywords
-        if result:
-            print(f"    -> LLM 필터: {len(candidate_keywords)}개 후보 -> {len(result)}개 (주제 관련만 유지)")
-            return result
-    except Exception:
-        pass
-    return candidate_keywords
+        print(f"    -> LLM 필터: {len(candidate_keywords)}개 후보 -> {len(result)}개 (주제 관련만 유지)")
+        return result
+    except Exception as exc:
+        raise RuntimeError("Topic keyword filtering failed") from exc
 
 
 # ---------------------------------------------------------------------------

@@ -23,27 +23,24 @@ def _rank_scores(indices_and_values: list[tuple[int, float]]) -> dict[int, dict]
     return result
 
 
-def detect_emphasis_by_std(y, sr, segments: list[dict]) -> list[dict]:
-    """
-    평균 초과 볼륨/피치 구간을 각각 랭킹화해 5~1점으로 점수화한다.
-    - volume_score: 전체 구간 평균 volume_metric을 넘는 구간 중 상위 20%부터 5~1점
-    - pitch_score: 전체 구간 평균 pitch_metric을 넘는 구간 중 상위 20%부터 5~1점
-    - audio_signal_score: volume_score + pitch_score
-    """
-    print("  [오디오 랭킹 기반] 분석 중...")
-
-    # RMS 에너지 계산
+def acoustic_features(y, sr):
+    """Share one signal pass between context ranking and individual utterances."""
     rms = librosa.feature.rms(y=y, hop_length=512)[0]
     rms_times = librosa.frames_to_time(np.arange(len(rms)), sr=sr, hop_length=512)
+    # Equivalent to centered piptrack, without keeping a lecture-sized spectrogram.
+    padded = np.pad(y, (1024, 1024))
+    peaks = []
+    for start in range(0, len(y) + 1, 512 * 1024):
+        pitches, magnitudes = librosa.piptrack(
+            y=padded[start:start + 2048 + 512 * 1023], sr=sr, hop_length=512, center=False
+        )
+        peaks.append(pitches[magnitudes.argmax(axis=0), np.arange(pitches.shape[1])])
+    return rms, rms_times, np.concatenate(peaks)
 
-    # 피치
-    pitches, magnitudes = librosa.piptrack(y=y, sr=sr, hop_length=512)
-    pitch_values = []
-    for t in range(pitches.shape[1]):
-        index = magnitudes[:, t].argmax()
-        pitch = pitches[index, t]
-        pitch_values.append(pitch if pitch > 0 else 0)
 
+def detect_emphasis_by_std(y, sr, segments: list[dict], *, features=None) -> list[dict]:
+    """Rank loudness and pitch within the requested scope, using the same feature frames."""
+    rms, rms_times, pitch_values = features if features is not None else acoustic_features(y, sr)
     metrics = []
     for idx, seg in enumerate(segments):
         start_time = seg['start']
@@ -129,3 +126,14 @@ def detect_emphasis_by_std(y, sr, segments: list[dict]) -> list[dict]:
     ratio = detected_count / len(segments) * 100 if segments else 0.0
     print(f"    -> 오디오 랭킹 기반: {detected_count}개 detected (전체의 {ratio:.1f}%), 점수 {len(emphasis_segments)}개")
     return emphasis_segments
+
+
+def attach_segment_audio(scenes, y, sr, features):
+    segments = [s for scene in scenes for ctx in scene["contexts"] for s in ctx["segments"]]
+    measurements = detect_emphasis_by_std(y, sr, segments, features=features)
+    for segment, measurement in zip(segments, measurements, strict=True):
+        segment["audio_emphasis"] = {"audio": {
+            k: v for k, v in measurement.items() if k not in ("text", "start", "end")
+        }}
+        segment["audio_scope"] = "segment"
+        segment["stressed"] = measurement["detected"]

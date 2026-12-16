@@ -5,6 +5,8 @@ import DevUploadPage from './pages/dev/DevUploadPage'
 import RecommendPage from './pages/RecommendPage'
 import LectureListPage from './pages/LectureListPage'
 import LecturePage   from './pages/LecturePage'
+import LectureComparePage from './pages/LectureComparePage'
+import EvaluationPage from './pages/EvaluationPage'
 import VerifierPage  from './pages/VerifierPage'
 import DevVerifierPage from './pages/dev/DevVerifierPage'
 import UploadPage from './pages/UploadPage'
@@ -12,6 +14,7 @@ import UploadJobPage from './pages/upload/UploadJobPage'
 import MainLayout    from './components/layout/MainLayout'
 
 export default function App() {
+  if (import.meta.env.MODE === 'evaluation') return <EvaluationPage />
   return (
     <BrowserRouter>
       <div className="app-shell">
@@ -26,6 +29,7 @@ export default function App() {
             <Route element={<MainLayout />}>
               <Route path="/lectures"   element={<LectureListPage />} />
               <Route path="/lectures/:id" element={<LecturePage />} />
+              <Route path="/lectures/:id/compare" element={<LectureComparePage />} />
               <Route path="/verify" element={<VerifierPage />} />
               <Route path="/upload" element={<UploadPage />} />
               <Route path="/verify/:lectureId" element={<UploadJobPage mode="verify" />} />

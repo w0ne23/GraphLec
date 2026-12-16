@@ -4,6 +4,10 @@
 
 # Environment & Secrets
 .env
+**/.env
+.venv/
+outputs/
+**/dist-evaluation/
 
 # Python Runtime
 **/__pycache__/

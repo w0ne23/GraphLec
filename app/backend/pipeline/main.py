@@ -39,6 +39,7 @@ import shutil
 import sys
 import time
 import argparse
+import hashlib
 import logging
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -227,7 +228,11 @@ def _transcribe_by_scene(
 # ──────────────────────────────────────────────────────────────
 
 def extract_slides(args, slides_dir: Path, output_dir: Path) -> dict:
-    from .slide_extractor import (
+    from .capture_backend import configure, signature
+
+    comparison = bool(getattr(args, "comparison_inputs", None))
+    configure(comparison=comparison)
+    from .verilec_capture.slide_extractor import (
         build_canonical_slide_annotations,
         build_scene_slide_map,
         extract_slides,
@@ -237,6 +242,21 @@ def extract_slides(args, slides_dir: Path, output_dir: Path) -> dict:
     meta_path = output_dir / f"{stem}_metadata.json"
     scene_slide_map_path = output_dir / f"{stem}_scene_slide_map.json"
     canonical_slide_annotations_path = output_dir / f"{stem}_canonical_slide_annotations.json"
+    provenance_path = output_dir / f"{stem}_capture_signature.json"
+    current_signature = signature(args.input, args)
+
+    def check_review():
+        if not comparison:
+            return
+        report = slides_dir / "llm_review_results.json"
+        if not report.is_file() or json.loads(report.read_bytes()).get("status") != "ok":
+            raise RuntimeError(f"Missing or incomplete scene review: {report}")
+
+    if meta_path.exists() and not args.force:
+        check_review()
+        recorded = json.loads(provenance_path.read_text()).get("signature") if provenance_path.exists() else None
+        if recorded != current_signature:
+            raise RuntimeError("Slide capture settings or implementation changed; use a fresh output directory or --force to rebuild all stages.")
 
     if _is_done(meta_path, "P1A extract_slides — 슬라이드 추출", args.force):
         return {
@@ -257,9 +277,11 @@ def extract_slides(args, slides_dir: Path, output_dir: Path) -> dict:
     )
     elapsed = time.time() - t0
 
+    check_review()
     _save_json(meta_path, metadata)
     _save_json(scene_slide_map_path, build_scene_slide_map(metadata))
     _save_json(canonical_slide_annotations_path, build_canonical_slide_annotations(metadata))
+    _save_json(provenance_path, {"signature": current_signature})
 
     scene_count = len({
         idx for idx in (
@@ -319,22 +341,26 @@ def analyze_audio_quality(args, output_dir: Path) -> dict:
 
 
 def textualize_slides(args, slides_dir: Path, output_dir: Path) -> dict:
-    from .slide_textualizer import TextualizationPipeline, Config as TextConfig
+    from .slide_textualizer import TextualizationPipeline, Config as TextConfig, validate_text_cache
 
     stem = Path(args.input).stem
     textualized_path = output_dir / f"{stem}_slide_textualized.json"
 
-    if _is_done(textualized_path, "P2A textualize_slides — 슬라이드 텍스트화", args.force):
-        return {"textualized_path": str(textualized_path), "elapsed": 0.0}
-
-    _banner("P2A textualize_slides — 슬라이드 텍스트화  (slide_textualizer)")
-    t0 = time.time()
     text_config = TextConfig(
         slides_dir=slides_dir,
         output_dir=output_dir,
         output_filename=textualized_path.name,
         max_retries=args.retries,
+        printed_output=(output_dir / f"{stem}_printed.json"
+                        if getattr(args, "comparison_inputs", None) else None),
+        source_video=Path(args.input) if getattr(args, "comparison_inputs", None) else None,
     )
+    if not args.force and textualized_path.is_file() and textualized_path.stat().st_size:
+        validate_text_cache(text_config, textualized_path)
+        return {"textualized_path": str(textualized_path), "elapsed": 0.0}
+
+    _banner("P2A textualize_slides — 슬라이드 텍스트화  (slide_textualizer)")
+    t0 = time.time()
     text_result = TextualizationPipeline(text_config).run()
     elapsed = time.time() - t0
 
@@ -350,12 +376,18 @@ def transcribe_audio(args, meta_path: str, duration: float, output_dir: Path) ->
     transcript_raw_path = output_dir / f"{stem}_transcript_raw.json"
 
     if _is_done(transcript_raw_path, "P2B transcribe_audio — 전체 전사", args.force):
+        if getattr(args, "comparison_inputs", None):
+            cached = json.loads(transcript_raw_path.read_bytes())
+            if not cached.get("segments") or cached.get("segment_count") != len(cached["segments"]):
+                raise RuntimeError("Missing or incomplete cached ASR for comparison")
         return {"transcript_raw_path": str(transcript_raw_path), "elapsed": 0.0}
 
     _banner("P2B transcribe_audio — 전체 전사  (Groq Whisper)")
     t0 = time.time()
     slide_ranges = load_slide_ranges(meta_path, duration) if meta_path and Path(meta_path).is_file() else []
     transcribe_result = _transcribe_by_scene(args.input, duration, meta_path, slide_ranges, output_dir)
+    if getattr(args, "comparison_inputs", None) and not transcribe_result.get("segments"):
+        raise RuntimeError("Missing raw ASR for comparison")
     payload = {
         "video_path": args.input,
         "segment_count": len(transcribe_result.get("segments", [])),
@@ -372,13 +404,23 @@ def transcribe_audio(args, meta_path: str, duration: float, output_dir: Path) ->
     return {"transcript_raw_path": str(transcript_raw_path), "elapsed": elapsed}
 
 
-def analyze_slide_annotations(args, slides_dir: Path, output_dir: Path) -> dict:
-    from .annotation_analyzer import analyze_all
+def analyze_slide_annotations(args, slides_dir: Path, output_dir: Path, transcript_raw_path=None) -> dict:
+    from .annotation_analyzer import analyze_all, VLM_MODEL
+    from .annotation_lifecycle import input_signature
+    from .ink_onset import refine_annotation_file
 
     stem = Path(args.input).stem
     annotation_path = output_dir / f"{stem}_annotation.json"
+    transcript_raw_path = transcript_raw_path or str(output_dir / f"{stem}_transcript_raw.json")
+    mode = getattr(args, "annotation_mode", "lifecycle")
+    manifest_path = annotation_path.with_suffix(".manifest.json")
+    printed_path = output_dir / f"{stem}_slide_textualized.json"
+    signature = input_signature(slides_dir, transcript_raw_path, "per_annot" if getattr(args, "per_annot_mode", False) else mode, VLM_MODEL, args.input, printed_path)
+    cached = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
 
-    if _is_done(annotation_path, "P3A analyze_annotation — 필기 강조 분석", args.force):
+    if cached.get("input_signature") == signature and _is_done(annotation_path, "P3A analyze_annotation — 필기 강조 분석", args.force):
+        if mode == "lifecycle" and not getattr(args, "per_annot_mode", False):
+            refine_annotation_file(args.input, slides_dir, annotation_path)
         return {"annotation_path": str(annotation_path), "elapsed": 0.0}
 
     _banner("P3A analyze_annotation — 필기 강조 분석  (annotation_analyzer)")
@@ -388,7 +430,13 @@ def analyze_slide_annotations(args, slides_dir: Path, output_dir: Path) -> dict:
         output_path=str(annotation_path),
         save_masks=args.masks,
         per_annot_mode=getattr(args, "per_annot_mode", False),
+        transcript_raw_path=transcript_raw_path,
+        analysis_mode=mode,
+        video_path=args.input,
+        printed_path=str(printed_path),
     )
+    if mode == "lifecycle" and not getattr(args, "per_annot_mode", False):
+        refine_annotation_file(args.input, slides_dir, annotation_path)
     elapsed = time.time() - t0
 
     n_annots = sum(len(r.get("annotations", [])) for r in annot_results)
@@ -413,7 +461,7 @@ def process_audio(
         expand_group_annotations_to_segments,
     )
     from .audio_analyzer import extract_audio_from_video
-    from .emphasis_audio import detect_emphasis_by_std
+    from .emphasis_audio import acoustic_features, attach_segment_audio, detect_emphasis_by_std
     from .emphasis_keyword import (
         detect_emphasis_by_keywords_weighted,
         detect_emphasis_by_topic_keyword_repetition,
@@ -429,6 +477,7 @@ def process_audio(
     silences_path = output_dir / f"{stem}_silences.json"
     emphasis_path = output_dir / f"{stem}_emphasis.json"
     by_scene_path = output_dir / f"{stem}_by_scene.json"
+    transcript_source = getattr(args, "transcript_source", "corrected")
 
     def _by_scene_has_context_schema(path: Path) -> bool:
         try:
@@ -461,6 +510,10 @@ def process_audio(
         and _by_scene_has_context_schema(by_scene_path)
     )
     if seg_ok and silences_ok and emphasis_ok and by_scene_ok:
+        cached = json.loads(by_scene_path.read_bytes())
+        if (cached.get("transcript_source") != transcript_source
+                or cached.get("audio_scope") != "context_and_segment"):
+            raise RuntimeError(f"{stem}: transcript or audio scope changed. Use a new output directory or --force.")
         print(f"\n  ⏭  P3B process_audio — 오디오 파이프라인 출력 파일 존재, 스킵")
         print(f"     {segments_path}")
         print(f"     {by_scene_path}")
@@ -553,22 +606,24 @@ def process_audio(
         print(f"    ✓ {len(segments_raw)}개 세그먼트, 무음 {len(detected_silences)}개  ({time.time()-t0:.1f}초)")
 
     # [3B-2] 텍스트 교정 (text_processor 내부 엔진)
-    print("  [3B-2] 텍스트 교정 (3-pass)...")
     t0 = time.time()
-    textualized_dir = Path(textualized_path).parent if textualized_path else output_dir
-    segments = correct_segments_two_pass(
-        segments=segments_raw,
-        metadata=metadata,
-        textualized_data=textualized_data,
-        textualized_dir=textualized_dir,
-    )
+    if transcript_source == "raw":
+        segments = segments_raw
+    else:
+        segments = correct_segments_two_pass(
+            segments=segments_raw,
+            metadata=metadata,
+            textualized_data=textualized_data,
+            textualized_dir=Path(textualized_path).parent if textualized_path else output_dir,
+        )
     segments_clean = [{k: v for k, v in s.items() if k != "words"} for s in segments]
     _save_json(segments_path, {
         "video_path": video_path,
         "segment_count": len(segments_clean),
+        "transcript_source": transcript_source,
         "segments": segments_clean,
     })
-    print(f"    ✓ 교정 완료  ({time.time()-t0:.1f}초)")
+    print(f"    전사문: {transcript_source} ({time.time()-t0:.1f}초)")
     # [3B-3] 침묵 구간 저장 (transcriber가 ffmpeg silencedetect로 사전 감지)
     print("  [3B-3] 침묵 구간 저장...")
     MIN_SILENCE_SEC = 0.6
@@ -640,7 +695,10 @@ def process_audio(
             _topic_keywords_override=topic_kw_set,
         )
         topic_keyword_scores = get_topic_keyword_score_map(topic_keyword_counts)
-        audio_emphasis = detect_emphasis_by_std(y, sr, groups)
+        features = acoustic_features(y, sr)
+        audio_emphasis = detect_emphasis_by_std(y, sr, groups, features=features)
+        if scenes_structure:
+            attach_segment_audio(scenes_structure, y, sr, features)
         keyword_emphasis = detect_emphasis_by_keywords_weighted(groups)
         topic_emphasis = detect_emphasis_by_topic_keyword_repetition(
             groups, window=2, min_keyword_len=2, max_segment_ratio=1.0,
@@ -702,7 +760,13 @@ def classify_slides(
     classified_path = output_dir / f"{stem}_slide_classified.json"
 
     if _is_done(classified_path, "G1A classify_slides — 슬라이드 분류", args.force):
-        return {"classified_path": str(classified_path), "elapsed": 0.0}
+        prior = json.loads(classified_path.read_bytes())
+        source = json.loads(Path(textualized_path).read_bytes())
+        if (all(prior.get("metadata", {}).get(k) == v for k, v in source["metadata"].items()
+                if k != "processing_time") and len(prior["scenes"]) == len(source["scenes"])
+                and all(all(old.get(k) == v for k, v in new.items()) for old, new in
+                        zip(prior["scenes"], source["scenes"]))):
+            return {"classified_path": str(classified_path), "elapsed": 0.0}
 
     _banner("G1A classify_slides — 슬라이드 분류  (slide_classifier)")
     t0 = time.time()
@@ -756,6 +820,11 @@ def save_scene_structure(args, audio_result: dict, output_dir: Path) -> dict:
         }
         return {
             "unit": "scene",
+            "transcript_source": getattr(args, "transcript_source", "corrected"),
+            "audio_scope": "context_and_segment" if all(
+                s.get("audio_scope") == "segment" for sc in public_scenes
+                for c in sc["contexts"] for s in c["segments"]
+            ) else "context",
             "scene_count": len(public_scenes),
             "slide_count": len(slide_numbers),
             "scenes": public_scenes,
@@ -788,7 +857,7 @@ def save_scene_structure(args, audio_result: dict, output_dir: Path) -> dict:
             "P3B process_audio — 오디오 후처리 결과를 확인해주세요."
         )
 
-    if _is_done(by_scene_path, "G1B save_scene_structure — scene 구조 저장", args.force):
+    if not annotated_groups and _is_done(by_scene_path, "G1B save_scene_structure — scene 구조 저장", args.force):
         return {
             "by_scene_path": str(by_scene_path),
             "elapsed": 0.0,
@@ -868,12 +937,39 @@ def fuse_preprocessed_data(
     output_dir: Path,
 ) -> dict:
     from .fusion import Config as FusionConfig, run_fusion
+    from . import gesture_preprocess
 
     stem = Path(args.input).stem
     fused_path = output_dir / f"{stem}_fused.json"
     by_scene_path = output_dir / f"{stem}_by_scene.json"
 
-    if _is_done(fused_path, "G2 fusion — 데이터 퓨전", args.force):
+    gestures = gesture_preprocess.enabled(stem)
+    if gestures:
+        from . import motion_meaning
+    review_model = os.getenv("GRAPHLEC_PREPROCESS_MODEL", "gpt-6-luna")
+    signature = {
+        "annotation_sha256": hashlib.sha256(Path(annotation_path).read_bytes()).hexdigest(),
+        "audio_sha256": hashlib.sha256(by_scene_path.read_bytes()).hexdigest(),
+        "classified_sha256": hashlib.sha256((output_dir / f"{stem}_slide_classified.json").read_bytes()).hexdigest(),
+        "gestures_enabled": gestures,
+        "context_model": review_model,
+    }
+    if not args.force and fused_path.is_file() and fused_path.stat().st_size:
+        saved = json.loads(fused_path.read_bytes())
+        meta = saved.get("fusion_metadata", {})
+        if (any(meta.get(k) != v for k, v in signature.items())
+                or (meta.get("contextual_deixis") or {}).get("status") not in ("completed", "no_candidates")):
+            raise RuntimeError(f"{stem}: fusion inputs or validation changed. Use a new output directory or --force.")
+        if gestures:
+            if not saved.get("fusion_metadata", {}).get("screen_motion"):
+                raise RuntimeError("기존 퓨전 결과에 화면 움직임 정보가 없습니다. --force로 다시 실행하세요.")
+            old = saved["fusion_metadata"].get("motion_meaning") or {}
+            mode = motion_meaning.provider()
+            if (old.get("method") != motion_meaning.METHOD
+                    or (mode == "off" and old.get("status") != "disabled")
+                    or (mode != "off" and (old.get("provider") != mode
+                                            or old.get("model") != motion_meaning.configured_model(mode)))):
+                raise RuntimeError("기존 퓨전 결과에 현재 모델의 지시어 해석이 없습니다. --force로 다시 실행하세요.")
         return {"fused_path": str(fused_path), "elapsed": 0.0}
 
     _banner("G2 fusion — 데이터 퓨전  (fusion)")
@@ -890,6 +986,28 @@ def fuse_preprocessed_data(
     )
     fused_output = run_fusion(cfg)
     fused_scenes = fused_output.get("scenes", [])
+    from .contextual_deixis import review
+    from .preprocess_llm import call_preprocess_llm
+    metadata = fused_output.setdefault("metadata", {})
+    metadata.update(signature)
+    if gestures:
+        motion_dir = output_dir / (stem + "_motion")
+        metadata["screen_motion"] = gesture_preprocess.run(
+            fused_output, args.input, args.slides, motion_dir,
+            language=getattr(args, "language", None) or "ko",
+        )
+        metadata["motion_meaning"] = motion_meaning.run(fused_output, motion_dir)
+        screen = metadata["motion_meaning"]
+        screen.setdefault("status", "completed" if screen.get("observations") else "no_candidates")
+    else:
+        metadata["motion_meaning"] = {"status": "not_run", "reason": "screen_motion_unavailable_or_disabled"}
+    # The single-new-mark resolver is a fallback, never a substitute for a sequence.
+    metadata["contextual_deixis"] = review(
+        fused_scenes, lambda prompt: call_preprocess_llm(prompt,stage="contextual_deixis"),
+        review_model, output_dir/"contextual_deixis_cache",
+    )
+    context = metadata["contextual_deixis"]
+    context["status"] = "completed" if context["cases"] else "no_candidates"
     fused_slides = fused_output.get("slides", [])
     logical_slide_count = len(fused_slides)
 
@@ -1430,14 +1548,32 @@ def run_verifier(
 
 
 def generate_graph_triples(args, output_dir: Path, slides_dir: Path) -> dict:
+    from .fused_to_graphrag_text import BASELINES, comparison_document
     from .json_to_graph_triples import Config as TripleConfig, GraphPipeline
 
     stem = Path(args.input).stem
     triples_parquet = output_dir / f"{stem}_graph_triples.parquet"
     nodes_parquet = output_dir / f"{stem}_nodes.parquet"
     edges_parquet = output_dir / f"{stem}_edges.parquet"
+    fingerprint_path = output_dir / f"{stem}_graph_inputs.json"
+    payload = (output_dir / f"{stem}_fused.json").read_bytes()
+    source = json.loads(payload)
+    if source.get("evidence_profile") in BASELINES:
+        comparison_document(source)
+        if any(p.exists() for p in (triples_parquet, nodes_parquet, edges_parquet)):
+            raise RuntimeError(f"{stem}: existing structural artifacts in a text-only directory")
+        return {"skipped": True, "reason": "text_only", "elapsed": 0.0}
+    inputs = {
+        "fused_sha256": hashlib.sha256(payload).hexdigest(),
+        "model": os.getenv("GRAPHLEC_GRAPH_EXTRACTION_MODEL", "gpt-6-luna"),
+        "title": (getattr(args, "title", "") or "").strip() or stem,
+    }
 
-    if _is_done(triples_parquet, "G3 graph_triples — 그래프 트리플 생성", args.force):
+    if not args.force and triples_parquet.is_file():
+        if (not fingerprint_path.is_file() or json.loads(fingerprint_path.read_bytes()) != inputs
+                or not all(path.is_file() and path.stat().st_size for path in
+                           (triples_parquet, nodes_parquet, edges_parquet))):
+            raise RuntimeError(f"{stem}: structure graph inputs changed or incomplete. Use a new output directory.")
         return {
             "triples_parquet": str(triples_parquet),
             "nodes_parquet": str(nodes_parquet),
@@ -1454,7 +1590,9 @@ def generate_graph_triples(args, output_dir: Path, slides_dir: Path) -> dict:
         slides_dir=slides_dir,
         lecture_title=(getattr(args, "title", "") or "").strip() or stem,
     )
+    fingerprint_path.unlink(missing_ok=True)
     GraphPipeline(cfg).run()
+    _save_json(fingerprint_path, inputs)
 
     elapsed = time.time() - t0
     _done("그래프 트리플 생성", elapsed)
@@ -1468,7 +1606,7 @@ def generate_graph_triples(args, output_dir: Path, slides_dir: Path) -> dict:
 
 def build_lance_index(args, output_dir: Path, slides_dir: Path) -> dict:
     """fused.json → 청크 임베딩 → Parquet + LanceDB (단일 테이블, stem 필터)."""
-    from .lance_ingest import default_lance_root, ingest_stem_to_lance, safe_index_label
+    from .lance_ingest import default_lance_root, ingest_stem_to_lance, safe_index_label, verify_cached_index
 
     stem = Path(args.input).stem
     from .config import output_paths
@@ -1484,15 +1622,20 @@ def build_lance_index(args, output_dir: Path, slides_dir: Path) -> dict:
     suffix = f"_{index_label}" if index_label else ""
     parquet_path = output_dir / f"{stem}_chunks_lance{suffix}.parquet"
 
-    if _is_done(parquet_path, "G4 lance_index — Lance 인덱스 생성", args.force):
-        return {"elapsed": 0.0, "parquet_path": str(parquet_path), "skipped": True}
-
     if not fused_path.exists():
         raise FileNotFoundError(f"G4 lance_index — fused 파일 없음. G2 fusion — 데이터 퓨전이 필요합니다: {fused_path}")
 
     embedding_provider = getattr(args, "embedding_provider", "openai")
     embedding_model = getattr(args, "embedding_model", None)
     embedding_dimensions = getattr(args, "embedding_dimensions", None)
+    if not args.force and parquet_path.is_file() and parquet_path.stat().st_size:
+        counts = verify_cached_index(
+            stem=stem, fused_path=fused_path, parquet_path=parquet_path, lance_root=lance_root,
+            embedding_provider=embedding_provider, embedding_model=embedding_model,
+            embedding_dimensions=embedding_dimensions, include_annotations=True,
+        )
+        return {"elapsed": 0.0, "parquet_path": str(parquet_path), "skipped": True,
+                "count": sum(counts.values()), "chunk_counts": counts}
     label_text = f", label={index_label}" if index_label else ""
     _banner(f"G4 lance_index — LanceDB 인덱스  ({embedding_provider} 임베딩 + lance_ingest{label_text})")
     t0 = time.time()
@@ -1505,7 +1648,10 @@ def build_lance_index(args, output_dir: Path, slides_dir: Path) -> dict:
         embedding_model=embedding_model,
         embedding_dimensions=embedding_dimensions,
         index_label=index_label,
+        include_annotations=True,
     )
+    if not result["ok"]:
+        raise RuntimeError(f"{stem}: Lance indexing failed ({result.get('reason')})")
     elapsed = time.time() - t0
     cnt = result.get("count", 0)
     _done(f"Lance 인덱스 ({cnt}청크)", elapsed)
@@ -1532,37 +1678,65 @@ def _write_graphrag_env(workspace_dir: Path, api_key: str) -> None:
     env_path.write_text("\n".join(existing).strip() + "\n", encoding="utf-8")
 
 
-def _patch_graphrag_extract_prompt(workspace_dir: Path) -> None:
-    """Keep bilingual lecture terms on one canonical GraphRAG entity."""
-    prompt_path = workspace_dir / "prompts" / "extract_graph.txt"
-    if not prompt_path.exists():
-        return
+def _lecture_prompts() -> dict[str, str]:
+    from .json_to_graph_triples import LECTURE_ENTITY_RULES, LECTURE_RELATION_RULES
 
-    text = prompt_path.read_text(encoding="utf-8")
-    original = text
-    marker = "-GraphLec Entity Canonicalization Rules-"
-    rules = f"""
-
-{marker}
-- The lecture content is primarily Korean and may include English terms in parentheses.
-- Use the dominant Korean lecture term as the canonical entity name when Korean and English refer to the same concept.
-- Treat parenthesized English terms, acronyms, capitalization variants, and translations as aliases, not separate entities.
-- Do not emit separate entities for bilingual variants, parenthesized aliases, acronyms, casing variants, or direct translations of the same concept; emit one canonical entity and mention aliases in the description.
-- If a concept appears only in English and no Korean equivalent is present in the text, keep the English name.
-- Apply the same canonical entity name consistently in relationships.
-"""
-
-    anchor = "Format each entity as (\"entity\"<|><entity_name><|><entity_type><|><entity_description>)"
-    if marker not in text and anchor in text:
-        text = text.replace(anchor, anchor + rules, 1)
-
-    text = text.replace(
-        "3. Return output in English as a single list of all the entities and relationships identified in steps 1 and 2. Use **##** as the list delimiter.",
-        "3. Return output in the dominant lecture language as a single list of all the entities and relationships identified in steps 1 and 2. For Korean lectures, use Korean canonical entity names and descriptions. Use **##** as the list delimiter.",
+    english = os.getenv("GRAPHLEC_TRANSCRIPT_LANGUAGE", "ko").strip().lower() == "en"
+    language = (
+        "The source language is English. Use English names and descriptions. Do not translate to Korean."
+        if english else
+        "The lecture is primarily Korean. Use Korean names and descriptions, keeping original technical identifiers."
     )
+    extract = f"""강의 원문 한 부분에서 확인되는 학습 대상과 관계를 추출한다.
+{language}
+입력에서 직접 확인되는 내용만 사용한다. 문서 앞뒤가 잘려 의미가 불확실한 대상을 추측하지 않는다.
+각 노드 설명에는 이 부분에서 확인되는 정의, 역할, 조건, 근거가 되는 예시를 구체적으로 남긴다.
+출처는 시스템이 입력 단위별로 기록하므로 출처 번호나 시각을 만들어 내지 않는다.
+{LECTURE_ENTITY_RULES}
+{LECTURE_RELATION_RULES}
+출력 규칙 (Microsoft GraphRAG):
+- 허용된 엔티티 타입: {{entity_types}}. 각 이름은 한 번만 쓰고, 관계의 양 끝에는 추출한 이름을 그대로 쓴다.
+- 엔티티 다음에 관계를 출력한다. 관계 설명의 첫 단어는 반드시 대괄호 안에 위 16개 타입 중 하나를 쓴다.
+- 관계는 방향을 지킨다. 문서에 함께 나온다는 사실만으로 연결하지 않는다. 강도는 1~10의 정수다.
+- 각 레코드는 한 줄로, 레코드 사이에 ##을 쓴다. 마크다운이나 인사말 없이 끝에 ##<|COMPLETE|>를 쓴다.
+("entity"<|>이름<|>타입<|>설명)
+("relationship"<|>출발 이름<|>도착 이름<|>[관계타입] 근거 설명<|>강도)
 
-    if text != original:
-        prompt_path.write_text(text, encoding="utf-8")
+형식 예시 (아래 예시를 실제 출력에 넣지 않는다):
+입력: 도르래는 회전축과 바퀴로 이루어져 있다.
+("entity"<|>도르래<|>system<|>회전축과 바퀴로 이루어진 장치다.)##
+("entity"<|>회전축<|>artifact<|>도르래의 구성 요소다.)##
+("entity"<|>바퀴<|>artifact<|>도르래의 구성 요소다.)##
+("relationship"<|>회전축<|>도르래<|>[part_of] 회전축은 도르래의 일부다.<|>10)##
+("relationship"<|>바퀴<|>도르래<|>[part_of] 바퀴는 도르래의 일부다.<|>10)##<|COMPLETE|>
+
+실제 입력:
+{{input_text}}
+출력:
+"""
+    summary = f"""{language}
+아래 강의 설명을 중복 없이 통합한다. 입력 밖의 지식을 추가하거나 모순을 임의로 해소하지 않는다.
+값, 단위, 부호, 수식, 식별자, 비교 대상과 조건을 구별한다. 관계 설명에 [관계타입]이 있으면
+각기 다른 타입과 그 방향을 모두 원문 대괄호 표기 그대로 보존한다. 최대 {{max_length}} 단어.
+대상: {{entity_name}}
+설명: {{description_list}}
+"""
+    return {"extract_graph.txt": extract, "summarize_descriptions.txt": summary}
+
+
+def _patch_graphrag_extract_prompt(workspace_dir: Path) -> None:
+    for filename, prompt in _lecture_prompts().items():
+        path = workspace_dir / "prompts" / filename
+        if not path.is_file() or path.read_text(encoding="utf-8") != prompt:
+            path.write_text(prompt, encoding="utf-8")
+
+
+def _graph_prompt_hashes(workspace_dir: Path) -> dict[str, str]:
+    return {
+        name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for name in _lecture_prompts()
+        if (path := workspace_dir / "prompts" / name).is_file()
+    }
 
 
 def _patch_graphrag_settings(workspace_dir: Path, concurrent_requests: int) -> None:
@@ -1577,6 +1751,15 @@ def _patch_graphrag_settings(workspace_dir: Path, concurrent_requests: int) -> N
         raise RuntimeError("G5 graphrag_index — settings.yaml 수정을 위해 PyYAML이 필요합니다.") from exc
 
     data = yaml.safe_load(settings_path.read_text(encoding="utf-8")) or {}
+    from .json_to_graph_triples import ENTITY_TYPES
+
+    # The stock person/place taxonomy loses lecture definitions and their relations.
+    data.setdefault("extract_graph", {}).update(
+        entity_types=sorted(ENTITY_TYPES), prompt="prompts/extract_graph.txt",
+        # Stock continuation unconditionally asserts that many entities were missed.
+        max_gleanings=0,
+    )
+    data.setdefault("summarize_descriptions", {})["prompt"] = "prompts/summarize_descriptions.txt"
     data["concurrent_requests"] = max(1, int(concurrent_requests))
     data.setdefault("async_mode", "threaded")
     settings_path.write_text(
@@ -1623,12 +1806,40 @@ def build_graphrag_index(args, output_dir: Path) -> dict:
     relationships_path = output_graph_dir / "relationships.parquet"
     input_path = input_dir / f"{stem}.txt"
     metrics_path = workspace_dir / "graphrag_index_metrics.json"
-    model_name = os.getenv("GRAPHLEC_GRAPHRAG_MODEL", "gpt-5.4-mini")
-    embedding_model = os.getenv("GRAPHLEC_GRAPHRAG_EMBEDDING_MODEL", "text-embedding-3-small")
+    model_name = os.getenv("GRAPHLEC_GRAPHRAG_MODEL", "gpt-6-luna")
+    embedding_model = os.getenv("GRAPHLEC_GRAPHRAG_EMBEDDING_MODEL", "text-embedding-3-large")
     method_name = getattr(args, "graphrag_method", "standard")
     concurrent_requests = int(os.getenv("GRAPHLEC_GRAPHRAG_CONCURRENT_REQUESTS", "50"))
     index_retries = int(os.getenv("GRAPHLEC_GRAPHRAG_INDEX_RETRIES", "1"))
     index_retry_wait_sec = _safe_float(os.getenv("GRAPHLEC_GRAPHRAG_INDEX_RETRY_WAIT_SEC", "30"), 30.0)
+    if not fused_path.is_file():
+        raise FileNotFoundError(f"G5 graphrag_index: missing {fused_path}")
+    graph_input = json.loads(fused_path.read_bytes())
+    corpus = fused_to_graphrag_text(graph_input, stem=stem)
+    corpus_hash = hashlib.sha256(corpus.encode()).hexdigest()
+    prompt_hashes = {k: hashlib.sha256(v.encode()).hexdigest() for k, v in _lecture_prompts().items()}
+    if graph_input.get("evidence_profile") and method_name != "standard":
+        raise ValueError("Comparison requires standard GraphRAG prompt-based extraction")
+    extra_inputs = [p for p in input_dir.glob("*.txt") if p != input_path]
+    if extra_inputs:
+        raise RuntimeError(f"{stem}: unrelated GraphRAG inputs in {input_dir}; use a separate workspace")
+    settings_path = workspace_dir / "settings.yaml"
+    if settings_path.is_file():
+        import yaml
+        from .json_to_graph_triples import ENTITY_TYPES
+        settings = yaml.safe_load(settings_path.read_text(encoding="utf-8")) or {}
+        if set((settings.get("extract_graph") or {}).get("entity_types") or []) != ENTITY_TYPES:
+            raise RuntimeError(f"{stem}: different entity types. Use a new GraphRAG workspace.")
+        if not args.force and (output_graph_dir / "entities.parquet").exists() and (
+            settings["extract_graph"].get("max_gleanings") != 0
+            or settings["extract_graph"].get("prompt") != "prompts/extract_graph.txt"
+            or settings.get("summarize_descriptions", {}).get("prompt") != "prompts/summarize_descriptions.txt"
+        ):
+            raise RuntimeError(f"{stem}: stale GraphRAG prompt settings. Use a separate workspace.")
+        for group, expected in (("completion_models", model_name), ("embedding_models", embedding_model)):
+            models = {entry.get("model") for entry in (settings.get(group) or {}).values()}
+            if models and models != {expected}:
+                raise RuntimeError(f"{stem}: {group} differs from {expected}; use a separate workspace")
 
     if (
         not args.force
@@ -1637,7 +1848,15 @@ def build_graphrag_index(args, output_dir: Path) -> dict:
         and relationships_path.exists()
         and relationships_path.stat().st_size > 0
     ):
-        print("\n  ⏭  G5 graphrag_index — GraphRAG parquet 출력 파일 존재, 스킵")
+        saved = json.loads(metrics_path.read_bytes()) if metrics_path.is_file() else {}
+        if (not settings_path.is_file() or not input_path.is_file() or input_path.read_text(encoding="utf-8") != corpus
+                or saved.get("stem") != stem or saved.get("prompt_sha256") != prompt_hashes
+                or _graph_prompt_hashes(workspace_dir) != prompt_hashes
+                or saved.get("status") != "done" or saved.get("corpus_sha256") != corpus_hash
+                or saved.get("model") != model_name or saved.get("embedding_model") != embedding_model
+                or saved.get("method") != method_name):
+            raise RuntimeError(f"{stem}: stale GraphRAG inputs or model. Use a separate workspace.")
+        print("G5: verified GraphRAG inputs, lecture prompts and model")
         print(f"     {output_graph_dir}")
         print("─" * 70)
         return {
@@ -1649,9 +1868,8 @@ def build_graphrag_index(args, output_dir: Path) -> dict:
             "relationships_parquet": str(relationships_path),
         }
 
-    if not fused_path.exists():
-        raise FileNotFoundError(f"G5 graphrag_index — fused 파일 없음. G2 fusion — 데이터 퓨전이 필요합니다: {fused_path}")
-
+    if graph_input.get("evidence_profile") == "L4" and not getattr(args, "paired_extraction", False):
+        raise RuntimeError("Comparison L4 needs the paired L3 index via evidence_profiles --index")
     graphrag_bin = _find_graphrag_executable()
     if not graphrag_bin:
         raise RuntimeError("G5 graphrag_index — graphrag CLI를 찾을 수 없습니다. requirements 설치 후 다시 실행하세요.")
@@ -1665,20 +1883,20 @@ def build_graphrag_index(args, output_dir: Path) -> dict:
 
     workspace_dir.mkdir(parents=True, exist_ok=True)
     input_dir.mkdir(parents=True, exist_ok=True)
-    with open(fused_path, "r", encoding="utf-8") as f:
-        fused = json.load(f)
-    input_path.write_text(fused_to_graphrag_text(fused, stem=stem), encoding="utf-8")
+    input_path.write_text(corpus, encoding="utf-8")
 
     env = os.environ.copy()
     env["GRAPHRAG_API_KEY"] = api_key
     env["PYTHONUNBUFFERED"] = "1"
-    _write_graphrag_env(workspace_dir, api_key)
+    if not graph_input.get("evidence_profile"):
+        _write_graphrag_env(workspace_dir, api_key)
 
     metrics_path.write_text(
         json.dumps(
             {
                 "stem": stem,
                 "status": "running",
+                "prompt_sha256": prompt_hashes,
                 "model": model_name,
                 "embedding_model": embedding_model,
                 "method": method_name,
@@ -1695,7 +1913,6 @@ def build_graphrag_index(args, output_dir: Path) -> dict:
         encoding="utf-8",
     )
 
-    settings_path = workspace_dir / "settings.yaml"
     if not settings_path.exists():
         subprocess.run(
             [
@@ -1711,10 +1928,13 @@ def build_graphrag_index(args, output_dir: Path) -> dict:
             check=True,
             env=env,
         )
-        _write_graphrag_env(workspace_dir, api_key)
+        if not graph_input.get("evidence_profile"):
+            _write_graphrag_env(workspace_dir, api_key)
 
     _patch_graphrag_settings(workspace_dir, concurrent_requests)
     _patch_graphrag_extract_prompt(workspace_dir)
+    if _graph_prompt_hashes(workspace_dir) != prompt_hashes:
+        raise RuntimeError(f"{stem}: unexpected GraphRAG prompt files")
 
     if args.force and output_graph_dir.exists():
         shutil.rmtree(output_graph_dir)
@@ -1739,6 +1959,8 @@ def build_graphrag_index(args, output_dir: Path) -> dict:
             {
                 "stem": stem,
                 "status": "done",
+                "prompt_sha256": prompt_hashes,
+                "corpus_sha256": corpus_hash,
                 "model": model_name,
                 "embedding_model": embedding_model,
                 "method": method_name,
@@ -1958,6 +2180,13 @@ def _print_generated_files(output_files: list[str]) -> None:
 def run_pipeline(args, progress_callback=None):
     from .pipelines.workflows import run_pipeline as _run_pipeline
 
+    if getattr(args, "comparison_inputs", None):
+        if getattr(args, "transcript_source", None) != "raw":
+            raise ValueError("--comparison-inputs requires --transcript-source raw")
+        if Path(args.comparison_inputs).exists():
+            raise FileExistsError(args.comparison_inputs)
+        if _normalize_pipeline_job_type(args.job_type) in (JOB_TYPE_VERIFY, JOB_TYPE_VERIFIED_UPLOAD):
+            raise ValueError("--comparison-inputs requires a graph workflow")
     return _run_pipeline(args, progress_callback, helpers=sys.modules[__name__])
 
 # ──────────────────────────────────────────────────────────────
@@ -1984,6 +2213,10 @@ def get_parser():
         """,
     )
     parser.add_argument("--input",  "-i", default="input/lecture.mp4", help="입력 강의 영상 경로 (.mp4)")
+    parser.add_argument("--transcript-source", choices=("corrected", "raw"), default="corrected",
+                        help="raw: 슬라이드 기반 교정 없이 원시 전사 사용")
+    parser.add_argument("--comparison-inputs", type=Path,
+                        help="원시 전사 기반 Fusion에서 L1~L4 입력을 새 폴더에 저장")
     parser.add_argument("--slides", "-s", default=str(DEFAULT_SLIDES_DIR),
                         help=f"슬라이드 프레임 저장 디렉토리 (default: {DEFAULT_SLIDES_DIR})")
     parser.add_argument("--output", "-o", default=str(DEFAULT_OUTPUT_DIR),
@@ -2008,6 +2241,7 @@ def get_parser():
         help="P1A extract_slides 시간 청크 병렬 추출 worker 수 (기본: 0, chunk 개수만큼 자동)",
     )
     parser.add_argument("--masks", action="store_true", help="P3A analyze_annotation diff 마스크 이미지 저장")
+    parser.add_argument("--annotation-mode", choices=["lifecycle", "legacy"], default="lifecycle")
     parser.add_argument(
         "--per-annot-mode",
         dest="per_annot_mode",

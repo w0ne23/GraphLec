@@ -143,6 +143,7 @@ def ingest_parquet_to_neo4j(
                     concept_node_ids.add(node_id)
 
             by_label: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            node_labels: dict[str, str] = {}
             for _, row in ndf.iterrows():
                 node_id = str(row.get("node_id", "")).strip()
                 if not node_id:
@@ -160,6 +161,8 @@ def ingest_parquet_to_neo4j(
                     continue
                 _require_identifier(label, "라벨")
                 labels_seen.add(label)
+                if node_labels.setdefault(node_id, label) != label:
+                    raise ValueError(f"Ambiguous structural node ID: {node_id}")
 
                 raw = _parse_properties_json(row.get("properties_json"))
                 props = _strip_none(flatten_props(raw))
@@ -178,7 +181,7 @@ def ingest_parquet_to_neo4j(
                     props_list=props_list,
                 )
 
-            by_rel: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            by_rel: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
             for _, row in edf.iterrows():
                 src = str(row.get("src_id", "")).strip()
                 tgt = str(row.get("tgt_id", "")).strip()
@@ -196,14 +199,19 @@ def ingest_parquet_to_neo4j(
                 _require_identifier(rel_type, "관계 타입")
                 raw = _parse_properties_json(row.get("properties_json"))
                 item_props = _strip_none(flatten_props(raw))
-                by_rel[rel_type].append({"src": src, "tgt": tgt, "props": item_props})
+                # Unlabelled MATCH cannot use the existing (stem, id) indexes.
+                if src not in node_labels or tgt not in node_labels:
+                    raise ValueError(f"Missing structural endpoint: {src} -> {tgt}")
+                group = node_labels[src], rel_type, node_labels[tgt]
+                by_rel[group].append({"src": src, "tgt": tgt, "props": item_props})
 
-            for rtype, items in by_rel.items():
+            for (src_label, rtype, tgt_label), items in by_rel.items():
                 rt = _require_identifier(rtype, "관계 타입")
                 tx.run(
                     f"""
                     UNWIND $items AS item
-                    MATCH (a {{stem: $stem, id: item.src}}), (b {{stem: $stem, id: item.tgt}})
+                    MATCH (a:`{src_label}` {{stem: $stem, id: item.src}}),
+                          (b:`{tgt_label}` {{stem: $stem, id: item.tgt}})
                     MERGE (a)-[r:`{rt}`]->(b)
                     SET r += item.props
                     """,

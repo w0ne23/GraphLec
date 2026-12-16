@@ -14,6 +14,7 @@ UI(React) 또는 내부 서비스로부터 stem + question 을 전달받아 처�
 from __future__ import annotations
 
 import json
+import base64
 import math
 import os
 import re
@@ -36,11 +37,29 @@ from pipeline.lance_ingest import default_lance_root, lance_search  # noqa: E402
 
 from .content_retrieval import (  # noqa: E402
     EvidenceItem,
+    comparison_question,
+    _prompt_ordered_items,
     build_prompt_contexts,
     build_sectioned_context,
     infer_intents_json,
     run_enhanced_content_pipeline,
+    _structured_to_items,
+    _has_lecture_overview_scope as _retrieval_overview_scope,
+    _is_visual_query as _retrieval_visual_query,
 )
+from .temporal_retrieval import requested_time_seconds
+from .screen_evidence import SCREEN_QUERY, jointly_cited, paired_answer_guidance, render_paired_answer, screen_context, screen_prompt, select_screen_evidence
+from .temporal_citations import temporal_citations
+from .utterance_ink import speech_scoped, SCOPE_NOTE
+from .mark_lookup import mark_types
+from .ink_position import comparison_axis, lookup_pair, pair_context
+from .evidence_metadata import evidence_catalog, load_annotation_frames, load_slides, metadata_context
+from .numbered_slide_retrieval import numbered_slide_context, requested_slide_numbers, run_numbered_slide_queries
+from .answer_grounding import GROUNDING_COMPLETENESS_RULES
+from .answer_review import check_uncited, review_answer, shown_sources
+from .lecture_focus import focus_instruction, lecture_focus_mode
+from . import comparison_plan as paired
+from . import reviewed_retrieval as reviewed
 app = FastAPI(title="GraphLEC Query Service", version="0.3.0")
 
 app.add_middleware(
@@ -70,7 +89,7 @@ GRAPH_SCHEMA = """
 - Scene          : id, stem, source_slide_id, scene_number, slide_number, start_sec, end_sec, role, emphasis_total
 - Context        : id, stem, slide_id, scene_id, context_index, start, end, stressed, text
 - Segment        : id, stem, start, end, text, stressed
-- AnnotationEmphasis : id, stem, type, target_content, score, confidence, timestamp_sec
+- AnnotationEmphasis : id, stem, type, target_content, handwritten_content, speech_interpretation, speech_alignment, score, confidence, timestamp_sec
 - GraphRAGEntity : id, stem, title, type, description, degree, frequency
 - GraphRAGTextUnit : id, stem, text, n_tokens
 - GraphRAGCommunity : id, stem, title, summary, rank, size
@@ -83,6 +102,7 @@ GRAPH_SCHEMA = """
 - (Scene)-[:HAS_CONTEXT]->(Context)
 - (Context)-[:HAS_SEGMENT]->(Segment)
 - (Scene)-[:HAS_ANNOTATION]->(AnnotationEmphasis)
+- (Segment)-[:TEMPORALLY_OVERLAPS]->(AnnotationEmphasis): 같은 장면의 관측 시각 겹침이며 의미 일치는 미검증
 - (Segment)-[:REFERS_TO]->(AnnotationEmphasis)
 - (GraphRAGEntity)-[:GRAPHRAG_RELATES_TO]->(GraphRAGEntity)
 - (GraphRAGEntity)-[:GRAPHRAG_SUPPORTED_BY]->(GraphRAGTextUnit)
@@ -123,6 +143,10 @@ ANSWER_SYSTEM_PROMPT = """
 - 근거에 없으면 추측하지 말고 짧게 "제공된 근거만으로는 답변하기 어렵습니다."라고 한다.
 - 근거에 "[질문 의도(모델 추론)]"가 있으면 참고만 하되, 답의 내용은 반드시 그 아래 실제 인용 근거에만 기대어라.
 - 의미 검색(보조)로 표시된 텍스트은 그래프 근거와 모순 없을 때만 보강에 사용한다.
+- 밑줄·동그라미·필기·표시의 존재와 대상은 실제 표시 기록으로 확인한다. 질문의 전제나 일반 설명만으로 표시를 보았다고 답하지 않는다.
+- 연결 묶음은 슬라이드·발화·표시의 출처 관계를 제공한다. 시간 겹침이나 지시어 후보를 검증된 의미 일치로 단정하지 않는다.
+- 지시 표현을 설명할 때 실제 필기 원본과 발화가 함께 있으면, 화면에서 확인한 대상과 발화에서 추론한 뜻을 구별해 설명한다. 둘을 결합해 설명한 문장에 두 출처를 인용한다. 같은 시각이었다는 사실만으로 대상을 확정하지 않는다.
+- '문맥상 …의 추정 대상'은 발화와 실제 필기가 함께 뒷받침하는 해석이다. 그 해석으로 지시 대상을 설명한 문장에는 실제로 사용한 발화와 필기를 인용한다. 같은 문장에서 이름을 생략했다는 이유만으로 답을 유보하지 않는다. 발화나 슬라이드만으로 답한 문장에 필기 인용을 덧붙이지 않는다. 자료가 충돌하거나 여러 대상이 가능하면 그 모호성을 설명한다.
 
 [복합 질문]
 - 질문이 정의와 예시·사례 등을 동시에 요구하면, 근거에서 가능한 범위로 각 요구를 모두 다룬다.
@@ -139,7 +163,7 @@ ANSWER_SYSTEM_PROMPT = """
 8. 질문에 사례·예시·예를 들어 등이 있으면 근거에서 1개 사례만 넣고, 없으면 "제공된 근거만으로는 사례를 확인하기 어렵습니다."라고 말한다.
 9. "정의:", "음성 발췌:" 같은 인위적 소제목 블록을 만들지 않는다.
 10. 한국어로 답한다.
-"""
+""" + GROUNDING_COMPLETENESS_RULES
 
 
 class InternalQueryRequest(BaseModel):
@@ -166,16 +190,20 @@ class RetrievedChunk(BaseModel):
     start_sec: Optional[float] = None
     end_sec: Optional[float] = None
     linked_node_id: Optional[str] = None
-    score_breakdown: Optional[dict[str, float]] = None
+    score_breakdown: Optional[dict[str, Any]] = None
 
 
 class QueryResponse(BaseModel):
     answer: str
+    raw_answer: Optional[str] = None  # Model text before presentation; paired-screen answers are JSON.
     timestamps: list[dict]
     graph: dict
     core_graph: dict = Field(default_factory=lambda: {"nodes": [], "edges": []})
     retrieved_chunks: list[RetrievedChunk]
     prompt_contexts: list[str] = Field(default_factory=list)
+    evidence_metadata: dict = Field(default_factory=dict)
+    screen_evidence: list[dict] = Field(default_factory=list)
+    reviewed_evidence: dict = Field(default_factory=dict)
     related_slides: list[dict] = Field(default_factory=list)
     source_mode: str = "default"
 
@@ -215,16 +243,11 @@ def _to_int_or_none(v: Any) -> Optional[int]:
 STRUCTURAL_KEYWORDS = [
     "몇 번",
     "슬라이드",
-    "시간",
-    "타임",
     "언제",
     "어디서",
     "강조",
     "몇 초",
     "구간",
-    "씬",
-    "장면",
-    "scene",
     "몇 분",
 ]
 
@@ -242,7 +265,6 @@ STOPWORDS = {
     "방법",
     "설명",
     "의미",
-    "정의",
     "개념",
     "차이",
     "관계",
@@ -292,6 +314,8 @@ def _is_emphasis_content_question(question: str) -> bool:
 
 
 def classify_question(question: str) -> str:
+    if requested_time_seconds(question) is not None:
+        return "content"
     if _is_visual_question(question):
         return "content"
     if _is_emphasis_content_question(question):
@@ -305,6 +329,9 @@ def classify_question(question: str) -> str:
         for k in ("뭐", "무엇", "어떤", "어느", "찾", "알려", "소개", "관련", "다루", "중요", "핵심", "강조", "비중", "순위", "랭킹")
     ):
         return "content"
+    if re.search(r"(?<!\w)(?:씬|장면|scene\b|타임(?:스탬프|라인|코드))|"
+                 r"(?:재생|시작|종료|강의|영상|소요)\s*시간|시간(?:대|순|코드|표시)", question, re.I):
+        return "structural"
     for kw in STRUCTURAL_KEYWORDS:
         if kw in question:
             return "structural"
@@ -320,16 +347,20 @@ def extract_keywords_from_question(question: str) -> list[str]:
         question,
     )
     keywords.extend(quoted)
+    keywords.extend(re.findall(r'(?:좁은|넓은)\s*의미', question))
 
     clean = re.sub(r"['\u2018\u2019\u201c\u201d\u300c\u300d]", " ", question)
     clean = re.sub(r"[?？!！.,，。·]", " ", clean)
     tokens = clean.split()
     for tok in tokens:
+        original_tok = tok
         tok = re.sub(
             r"(은|는|이|가|을|를|의|에|에서|에게|로|으로|와|과|도|만|까지|부터|처럼|이란|란|으로서|로서)$",
             "",
             tok,
         )
+        if len(tok) < 2 and len(original_tok) >= 2:
+            tok = original_tok
         tok = tok.strip()
         if tok in {"중요한", "중요하게", "중요도"}:
             tok = "중요"
@@ -379,31 +410,49 @@ def _is_retryable_llm_error(error: Exception) -> bool:
     return any(k in err_s for k in ("429", "500", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "high demand", "overloaded"))
 
 
-def _call_llm_raw(contents: str, system_instruction: str, *, temperature: float = 0.0, max_tokens: int = 2048) -> str:
+def _call_llm_raw(contents: str, system_instruction: str, *, temperature: float = 0.0, max_tokens: int = 2048,
+                  json_output: bool = False, source_images: dict[str, bytes] | None = None) -> str:
     last_err: Optional[Exception] = None
     for delay in RETRY_DELAYS:
         if delay:
             time.sleep(delay)
         try:
             if QUERY_LLM_PROVIDER == "openai":
-                r = _openai_client().chat.completions.create(
-                    model=QUERY_OPENAI_MODEL,
-                    messages=[
+                body = contents
+                if source_images:
+                    body = [{"type":"text","text":contents}]
+                    for sid,image in source_images.items():
+                        body.extend([{"type":"text","text":"원본 관측 프레임: "+sid},{"type":"image_url",
+                            "image_url":{"url":"data:image/jpeg;base64,"+base64.b64encode(image).decode("ascii")}}])
+                params = {
+                    "model": QUERY_OPENAI_MODEL,
+                    "messages": [
                         {"role": "system", "content": system_instruction},
-                        {"role": "user", "content": contents},
+                        {"role": "user", "content": body},
                     ],
-                    temperature=temperature,
-                    max_completion_tokens=max_tokens,
-                )
+                    "max_completion_tokens": max_tokens,
+                }
+                if QUERY_OPENAI_MODEL != "gpt-6-luna":
+                    params["temperature"] = temperature
+                if json_output:
+                    params["response_format"] = {"type":"json_object"}
+                r = _openai_client().chat.completions.create(**params)
                 return (r.choices[0].message.content or "").strip()
             client = _gemini_client()
+            parts = contents
+            if source_images:
+                from google.genai import types
+                parts=[contents]
+                for sid,image in source_images.items():
+                    parts.extend(["원본 관측 프레임: "+sid, types.Part.from_bytes(data=image,mime_type="image/jpeg")])
             r = client.models.generate_content(
                 model=GEMINI_ANSWER_MODEL,
-                contents=contents,
+                contents=parts,
                 config={
                     "system_instruction": system_instruction,
                     "temperature": temperature,
                     "max_output_tokens": max_tokens,
+                    **({"response_mime_type": "application/json"} if json_output else {}),
                 },
             )
             return (r.text or "").strip()
@@ -489,6 +538,9 @@ def _call_gemini_answer(
     question: str,
     conversation_history: Optional[list[dict[str, str]]] = None,
     resolved_question: Optional[str] = None,
+    paired_screen: Optional[dict] = None,
+    position_ids: tuple[str, ...] = (),
+    source_images: dict[str, bytes] | None = None,
 ) -> str:
     history = _format_conversation_history(conversation_history or [])
     history_block = f"이전 대화:\n{history}\n\n" if history else ""
@@ -496,7 +548,16 @@ def _call_gemini_answer(
     if resolved_question and resolved_question.strip() and resolved_question.strip() != question.strip():
         resolved_block = f"이전 대화를 반영한 검색 질문: {resolved_question.strip()}\n\n"
     contents = f"{history_block}현재 질문: {question}\n\n{resolved_block}근거:\n{context}"
-    return _call_llm_raw(contents, ANSWER_SYSTEM_PROMPT, temperature=0.2, max_tokens=2048)
+    system = ANSWER_SYSTEM_PROMPT
+    image_options = {"source_images":source_images} if source_images else {}
+    if position_ids:
+        system += ("\n서로 다른 필기의 위치를 비교할 수 있는 좌표가 있다. 실제로 그 좌표를 근거로 "
+                   "비교했다면 해당 설명에 사용한 출처만 인용한다. 발화만 쓰거나 판단을 보류해도 된다. 후보 출처: "
+                   + ", ".join(position_ids))
+    if paired_screen:
+        system += paired_answer_guidance(paired_screen)
+        return _call_llm_raw(contents, system, temperature=0.2, max_tokens=2048, json_output=True, **image_options)
+    return _call_llm_raw(contents, system, temperature=0.2, max_tokens=2048, **image_options)
 
 
 def _dedupe_preserve_order(items: list[str]) -> list[str]:
@@ -510,11 +571,15 @@ def _dedupe_preserve_order(items: list[str]) -> list[str]:
     return out
 
 
-def _clean_answer_text(text: str) -> str:
-    prev = None
-    while prev != text:
-        prev = text
-        text = re.sub(r"\([^()]*GraphRAG[^()]*\)", "", text)
+def _clean_answer_text(text: str, *, preserve_citations: bool = False) -> str:
+    if preserve_citations:
+        # A parenthesis may contain both a source-kind label and an actual source ID.
+        text = re.sub(r"\(GraphRAG\s+(?:개념(?:\s+관계)?|관계)\)", "", text)
+    else:
+        prev = None
+        while prev != text:
+            prev = text
+            text = re.sub(r"\([^()]*GraphRAG[^()]*\)", "", text)
     text = re.sub(r"\(음성 발췌\)", "", text)
     text = re.sub(r"\s*,\s*(?=[),])", "", text)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -578,6 +643,8 @@ def _format_seconds_ko(seconds: float) -> str:
 def _convert_second_mentions_to_min_sec(text: str) -> str:
     def repl(match: re.Match) -> str:
         number = match.group(1)
+        if "." in number:
+            return match.group(0)  # Never round a fractional playback citation.
         try:
             return _format_seconds_ko(float(number))
         except (TypeError, ValueError):
@@ -647,25 +714,13 @@ def _compact_answer(
     if not raw:
         return raw
 
-    cleaned = _clean_answer_text(raw)
+    cleaned = _clean_answer_text(raw, preserve_citations=True)
     cleaned = cleaned.replace("**", "")
     preserve_location_text = source_mode in {"visual_location", "scene_location"} or _is_location_question(question)
 
     cleaned = re.sub(r"[ \t]+[*-]\s+([^:：\n]{1,40})[:：]\s*", r"\n- \1: ", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     if not preserve_location_text:
-        cleaned = re.sub(r"\s*출처\s*:.*$", "", cleaned, flags=re.S).strip()
-        cleaned = re.sub(r"\n*\s*출처\s*\n(?:\s*[-*].*(?:\n|$))+\s*$", "", cleaned).strip()
-        cleaned = re.sub(
-            r"\s*\((?:슬라이드\s*\d+\s*,?\s*)?(?:약\s*)?\d+(?:\.\d+)?초\)\s*",
-            " ",
-            cleaned,
-        )
-        cleaned = re.sub(
-            r"\s*\(슬라이드\s*\d+\)\s*",
-            " ",
-            cleaned,
-        )
         cleaned = re.sub(
             r"\s*\(?\s*관련\s*영상\s*구간에서\s*확인할\s*수\s*있습니다\.?\s*\)?",
             "",
@@ -733,6 +788,9 @@ def run_cypher_safe_structural(
         return run_cypher_structural(session, fixed_cypher, stem), fixed_cypher
 
 
+STRUCTURAL_PROMPT_ROWS = 25
+
+
 def _build_structural_context(question: str, raw_rows: list[dict[str, Any]], cypher: str) -> str:
     lines = [
         f"질문: {question}",
@@ -740,8 +798,8 @@ def _build_structural_context(question: str, raw_rows: list[dict[str, Any]], cyp
         "[지식 그래프 조회 결과 — 구조 질문]",
         f"실행 Cypher:\n{cypher[:2000]}",
         "",
-        "결과(JSON, 상위 25행):",
-        json.dumps(raw_rows[:25], ensure_ascii=False, default=str),
+        f"결과(JSON, 상위 {STRUCTURAL_PROMPT_ROWS}행):",
+        json.dumps(raw_rows[:STRUCTURAL_PROMPT_ROWS], ensure_ascii=False, default=str),
     ]
     return "\n".join(lines)
 
@@ -837,6 +895,7 @@ def _graph_from_content_structured(structured: dict[str, list[dict[str, Any]]]) 
                 "Context": "#81ECEC",
                 "Segment": "#45B7D1",
                 "VisualAsset": "#F59E0B",
+                "AnnotationEmphasis": "#F2994A",
             }
             nodes[nid] = {
                 "id": nid,
@@ -845,6 +904,16 @@ def _graph_from_content_structured(structured: dict[str, list[dict[str, Any]]]) 
                 "title": title[:300],
                 "type": ntype,
             }
+
+    for r in structured.get("annotations", []):
+        aid, scene_id = str(r.get("annotation_id") or ""), str(r.get("scene_id") or "")
+        if scene_id:
+            add_node(scene_id, "scene", "Scene")
+        if aid:
+            add_node(aid, str(r.get("target_content") or r.get("handwritten_content") or r.get("annotation_type") or "표시"),
+                     "AnnotationEmphasis", str(r.get("target_content") or r.get("handwritten_content") or ""))
+        if scene_id and aid:
+            edges.append({"from": scene_id, "to": aid, "label": "HAS_ANNOTATION"})
 
     for r in structured.get("segments", []):
         slid = str(r.get("slide_id", ""))
@@ -865,6 +934,19 @@ def _graph_from_content_structured(structured: dict[str, list[dict[str, Any]]]) 
             edges.append({"from": scene_id, "to": ctx_id, "label": "HAS_CONTEXT"})
         if ctx_id and segid:
             edges.append({"from": ctx_id, "to": segid, "label": "HAS_SEGMENT"})
+
+    for r in structured.get("temporal_links", []):
+        sid, aid = str(r.get("segment_id") or ""), str(r.get("annotation_id") or "")
+        if sid in nodes and aid in nodes:
+            label = {"new_during_speech":"NEW_INK_DURING","ink_before_named_speech":"INK_BEFORE_NAMED_SPEECH",
+                     "growth_during_utterance":"INK_GROWS_DURING",
+                     "previous_mark_explicitly_named":"DEICTIC_CANDIDATE",
+                     "named_observation_only":"DEICTIC_CANDIDATE"}.get(r.get("match_method"),"TEMPORALLY_OVERLAPS")
+            edges.append({"from": sid, "to": aid, "label": label})
+    for r in structured.get('deictic_links', []):
+        sid, aid = str(r.get('segment_id') or ''), str(r.get('annotation_id') or '')
+        if sid in nodes and aid in nodes:
+            edges.append({'from': sid, 'to': aid, 'label': 'DEICTIC_CANDIDATE'})
 
     for r in structured.get("slides", []):
         slid = str(r.get("slide_id", ""))
@@ -1456,7 +1538,7 @@ def _evidence_to_retrieved_chunks(stem: str, items: list[EvidenceItem]) -> list[
     """LLM 컨텍스트에 실제로 선택된 근거를 API 출처 청크로 변환한다."""
     out: list[RetrievedChunk] = []
     for it in items:
-        if it.start_sec is None and it.slide_number is None:
+        if it.start_sec is None and it.slide_number is None and it.chunk_type != "text_unit":
             continue
         cid = it.uid
         if cid.startswith("lance:"):
@@ -1480,6 +1562,8 @@ def _evidence_to_retrieved_chunks(stem: str, items: list[EvidenceItem]) -> list[
 
 def _chunk_needs_segment_label(chunk: RetrievedChunk) -> bool:
     if chunk.start_sec is None:
+        return False
+    if chunk.chunk_type == "annotation":
         return False
     text = (chunk.text or "").strip()
     if not text:
@@ -1620,7 +1704,7 @@ def _hydrate_chunk_segment_labels(
 
 def _structural_rows_to_retrieved_chunks(stem: str, rows: list[dict[str, Any]]) -> list[RetrievedChunk]:
     out: list[RetrievedChunk] = []
-    for i, row in enumerate(rows[:20], start=1):
+    for i, row in enumerate(rows[:25], start=1):
         start_val = row.get("start") if row.get("start") is not None else row.get("start_sec")
         end_val = row.get("end") if row.get("end") is not None else row.get("end_sec")
         start = _to_float_or_none(start_val)
@@ -1665,7 +1749,7 @@ def _chunks_to_timestamps(chunks: list[RetrievedChunk]) -> list[dict]:
 
 
 def _is_visual_question(question: str) -> bool:
-    return any(k in question for k in ("시각자료", "그림", "이미지", "표", "도표", "비교표", "다이어그램", "구조도", "화살표", "양방향"))
+    return _retrieval_visual_query(question)
 
 
 def _is_visual_interpretation_question(question: str) -> bool:
@@ -1686,7 +1770,7 @@ def _is_visual_list_question(question: str) -> bool:
 
 
 def _is_lecture_overview_question(question: str) -> bool:
-    return _has_lecture_overview_scope(question)
+    return bool(lecture_focus_mode(question)) or _retrieval_overview_scope(question)
 
 
 def _has_lecture_overview_scope(question: str) -> bool:
@@ -1774,6 +1858,8 @@ def _chunk_score(item: EvidenceItem) -> float:
 
 def _emphasis_score_for_item(item: EvidenceItem) -> float:
     row = item.row or {}
+    if item.kind == "annotation":
+        return _to_float_or_none(row.get("score")) or 0.0
     if item.kind == "segment":
         return max(
             _to_float_or_none(row.get("scene_emphasis_total")) or 0.0,
@@ -1867,7 +1953,13 @@ def _focus_keywords_for_location(question: str) -> list[str]:
 
 
 def _source_items_for_question(question: str, items: list[EvidenceItem]) -> list[EvidenceItem]:
+    if requested_time_seconds(question) is not None:
+        return items
     if _is_visual_question(question):
+        # A visual explanation can require speech, concepts and annotations together.
+        # Restrict evidence to assets only for an explicit visual inventory request.
+        if not _is_visual_list_question(question):
+            return items
         visual_items = [
             it for it in items
             if it.kind == "visual_asset" and it.slide_number is not None
@@ -1879,79 +1971,9 @@ def _source_items_for_question(question: str, items: list[EvidenceItem]) -> list
                 visual_items.sort(key=_chunk_score, reverse=True)
             return visual_items[:8 if _is_visual_list_question(question) else 4]
 
-    if _is_core_content_question(question):
-        candidates = [
-            it for it in items
-            if it.kind in {"graphrag_entity", "graphrag_relationship", "slide_text", "slide_concept", "visual_asset"}
-            and not _is_overview_item(it)
-            and not _is_low_signal_slide_item(it)
-        ]
-        if candidates:
-            candidates.sort(
-                key=lambda it: (
-                    _overview_related_score(it),
-                    _emphasis_score_for_item(it),
-                    _chunk_score(it),
-                ),
-                reverse=True,
-            )
-            return candidates[:8]
-
-    if _is_emphasis_overview_question(question):
-        candidates = [
-            it for it in items
-            if it.kind in {"graphrag_entity", "graphrag_relationship", "slide_text", "slide_concept", "visual_asset"}
-            and not _is_overview_item(it)
-            and not _is_low_signal_slide_item(it)
-        ]
-        if candidates:
-            candidates.sort(
-                key=lambda it: (
-                    _emphasis_score_for_item(it),
-                    _overview_related_score(it),
-                    _chunk_score(it),
-                ),
-                reverse=True,
-            )
-            return candidates[:8]
-
-    if not _is_location_question(question):
-        if _is_overview_target_question(question):
-            return items
-        non_overview = [it for it in items if not _is_overview_item(it)]
-        return non_overview or items
-
-    keywords = _focus_keywords_for_location(question)
-
-    if not _is_emphasis_location_question(question):
-        candidates = [
-            it for it in items
-            if it.kind in {"segment", "slide_text", "slide_concept", "visual_asset", "lance_strict"}
-            and it.slide_number is not None
-            and not _is_overview_item(it)
-        ]
-        if keywords:
-            focused = [it for it in candidates if any(k.lower() in it.text.lower() for k in keywords)]
-            if focused:
-                candidates = focused
-        if not candidates:
-            return items
-        candidates.sort(key=_chunk_score, reverse=True)
-        return candidates[:4]
-
-    keywords = [k for k in keywords if k not in {"강조"}]
-    emphasized = [it for it in items if _emphasis_score_for_item(it) > 0]
-    non_overview = [it for it in emphasized if not _is_overview_item(it)]
-    if non_overview:
-        emphasized = non_overview
-    if keywords:
-        focused = [it for it in emphasized if any(k.lower() in it.text.lower() for k in keywords)]
-        if focused:
-            emphasized = focused
-    if not emphasized:
-        return items
-    emphasized.sort(key=lambda it: (_emphasis_score_for_item(it), _chunk_score(it)), reverse=True)
-    return emphasized[:4]
+    # Retrieval already applies relevance, diversity and a common evidence budget.
+    # Source kinds must not remove one part of a compound question here.
+    return items
 
 
 def _visual_asset_slide_numbers(items: list[EvidenceItem], question: str = "") -> set[int]:
@@ -2018,6 +2040,8 @@ def _filter_visual_question_chunks(
     items: list[EvidenceItem],
     chunks: list[RetrievedChunk],
 ) -> list[RetrievedChunk]:
+    if not (_is_visual_list_question(question) or _is_location_question(question)):
+        return chunks
     visual_slides = _visual_asset_slide_numbers(items, question)
     if not visual_slides or not _is_visual_question(question):
         return chunks
@@ -2034,11 +2058,13 @@ def _filter_visual_question_chunks(
 
 
 def _source_mode_for(question: str, items: list[EvidenceItem]) -> str:
+    if requested_time_seconds(question) is not None:
+        return "default"
     if _is_lecture_overview_question(question):
         return "overview"
     if _is_core_content_question(question) or _is_emphasis_overview_question(question):
         return "overview"
-    if _is_visual_question(question) and _visual_asset_slide_numbers(items, question):
+    if (_is_visual_list_question(question) or _is_location_question(question)) and _is_visual_question(question) and _visual_asset_slide_numbers(items, question):
         return "visual_location"
     if _is_emphasis_location_question(question):
         return "scene_location"
@@ -2111,21 +2137,24 @@ def _related_slides_from_evidence(
         elif it.kind == "graphrag_entity":
             row = it.row or {}
             item_score = score if score is not None else _overview_related_score(it)
-            for idx, slide_number in enumerate(row.get("slide_numbers") or []):
+            # Only an actual scene -> slide edge establishes a playback time.
+            starts = {}
+            for occurrence in row.get("slide_occurrences") or []:
+                number = _to_int_or_none(occurrence.get("slide_number"))
+                start = _to_float_or_none(occurrence.get("start_sec"))
+                if number is not None and start is not None and start >= 0:
+                    starts[number] = min(starts.get(number, start), start)
+            for slide_number in row.get("slide_numbers") or []:
                 try:
                     sn = int(slide_number)
                 except (TypeError, ValueError):
                     continue
                 if visual_slides and sn not in visual_slides:
                     continue
-                start_sec = None
-                scene_starts = row.get("scene_start_secs") or []
-                if idx < len(scene_starts):
-                    start_sec = scene_starts[idx]
                 scored.append(
                     {
                         "slide_number": sn,
-                        "start_sec": start_sec,
+                        "start_sec": starts.get(sn),
                         "score": item_score,
                         "label": f"슬라이드 {sn}",
                         "_order": order_by_slide.get(sn, 10**9),
@@ -2764,9 +2793,10 @@ async def internal_query_graph_evidence(req: InternalGraphQueryRequest) -> Graph
     )
 
 
-def _empty_query_response() -> QueryResponse:
+def _empty_query_response(answer: str = "제공된 그래프 근거만으로는 답변하기 어렵습니다. 질문을 더 구체화하거나 강의 그래프 생성/적재 상태를 확인해주세요.", *, raw_answer: Optional[str] = None) -> QueryResponse:
     return QueryResponse(
-        answer="제공된 그래프 근거만으로는 답변하기 어렵습니다. 질문을 더 구체화하거나 강의 그래프 생성/적재 상태를 확인해주세요.",
+        answer=answer,
+        raw_answer=raw_answer,
         timestamps=[],
         graph={"nodes": [], "edges": []},
         core_graph={"nodes": [], "edges": []},
@@ -2774,6 +2804,101 @@ def _empty_query_response() -> QueryResponse:
         related_slides=[],
         source_mode="default",
     )
+
+
+def _deliver_reviewed(lookup, anchors, context, prompts, catalog, audit=None):
+    sources, images, skipped = reviewed.pack_sources(lookup, anchors)
+    ranking = {r["id"]:(i,r["score"]) for i,r in enumerate((audit or {}).get("candidate_ranking",[]), 1)}
+    trace = {"search_candidates": [dict(r, rank=ranking.get(r["id"],(None,None))[0],
+                                         score=ranking.get(r["id"],(None,None))[1])
+                                   for r in (audit or {}).get("reviewed_search_candidates", [])],
+             "selected_anchors": [a["segment_id"] for a in anchors],
+             "sources": sources, "image_ids": list(images), "skipped": skipped}
+    if sources:
+        notes = [reviewed.source_note(s) for s in sources]
+        notes.append("첨부 출처는 해당 발화의 지시 위치에 관한 보조 자료다. 자동 추정은 확정이 아니며 "
+                     "위치만 관측된 경우 대상의 의미는 발화와 원본을 함께 보고 판단한다. "
+                     "답에 실제로 사용한 출처만 인용한다. 발화 자체로 충분하면 화면이나 필기를 인용할 필요는 없다.")
+        prompts.extend(notes)
+        context += "\n" + "\n".join(notes)
+        by_id = {i["id"]:i for i in catalog["items"]}
+        for s in sources:
+            if s["id"] not in by_id:
+                item=dict(id=s["id"],kind=s["kind"],slide_numbers=[s["slide_number"]],start_sec=s["observed_sec"],
+                          text=reviewed.source_note(s),extra={})
+                by_id[s["id"]]=item
+                catalog["items"].append(item)
+            item=by_id[s["id"]]
+            if not item.get("reviewed_occurrences") and item.get("playback_sec") is None:
+                item["playback_sec"]=s["observed_sec"]
+            item.setdefault("reviewed_occurrences",[]).append(dict(anchor=s["anchor"],sec=s["observed_sec"],
+                phrase=s["phrase"],bbox=s["bbox"],frame_index=s["frame_index"]))
+    return context, trace, ({"source_images":images} if images else {})
+
+
+def _review_chunks(stem,chunks,trace):
+    known={c.linked_node_id for c in chunks}
+    for s in trace.get("sources",()):
+        if s["id"] not in known:
+            chunks.append(RetrievedChunk(stem=stem,chunk_id=s["id"],linked_node_id=s["id"],chunk_type=s["kind"],
+                text=reviewed.source_note(s),slide_number=s["slide_number"],start_sec=s["observed_sec"]))
+            known.add(s["id"])
+
+
+def _answer_numbered_slides(req: InternalQueryRequest, question: str, numbers: tuple[int, ...]) -> QueryResponse:
+    stem = req.stem.strip()
+    with _neo4j_driver() as driver, driver.session(default_access_mode='READ') as session:
+        structured = run_numbered_slide_queries(session, stem, numbers, extract_keywords_from_question(question),
+                                               at_time=requested_time_seconds(question))
+        slide_metrics = load_slides(session, stem) if structured['slides'] else {}
+        annotation_frames = load_annotation_frames(session, stem, (r['annotation_id'] for r in structured['annotations']))
+        lookup = reviewed.source_rows(session,stem,[r["segment_id"] for r in structured["segments"] if reviewed.valid_refs(r)])
+    slides = structured['slides']
+    missing = [str(n) for n in numbers if not any(s['slide_number'] == n for s in slides)]
+    if not slides:
+        return _empty_query_response(f"제공된 자료에서 요청한 슬라이드({', '.join(missing)}번)의 근거를 확인할 수 없습니다.")
+
+    context = numbered_slide_context(question, structured)
+    if missing:
+        context += f"\n확인할 수 없는 슬라이드 번호: {', '.join(missing)}. 이 슬라이드의 내용은 추측하지 않는다."
+    refs = [{'slide_number': s['slide_number'], 'start_sec': s['start_sec'],
+             'score': 1 - i / len(slides), 'label': f"슬라이드 {s['slide_number']}"} for i, s in enumerate(slides)]
+    chunks = [RetrievedChunk(stem=stem, chunk_id=s['slide_id'], linked_node_id=s['slide_id'], chunk_type='slide',
+                             text=str(s['slide_text'] or s['t1_structure'] or s['title'] or '')[:2000],
+                             slide_number=s['slide_number'], start_sec=s['start_sec'], end_sec=s['end_sec']) for s in slides]
+    for row in structured['segments']:
+        chunks.append(RetrievedChunk(stem=stem, chunk_id=row['segment_id'], linked_node_id=row['segment_id'],
+            chunk_type='segment', text=str(row['segment_text'] or '')[:600], slide_number=row['slide_number'],
+            start_sec=row['start'], end_sec=row['end'], score_breakdown={
+                'original_start_sec': row['original_start'], 'original_end_sec': row['original_end'],
+                'source': 'slide_interval_overlap'}))
+    for row in structured['visual_assets']:
+        chunks.append(RetrievedChunk(stem=stem, chunk_id=row['visual_asset_id'], linked_node_id=row['visual_asset_id'],
+            chunk_type='slide', text=str(row['description'] or row['raw_text'] or '')[:1200],
+            slide_number=row['slide_number'], start_sec=row['start_sec'], end_sec=row['end_sec']))
+    for row in structured['annotations']:
+        chunks.append(RetrievedChunk(stem=stem, chunk_id=row['annotation_id'], linked_node_id=row['annotation_id'],
+            chunk_type='annotation', text=' / '.join(str(row.get(k) or '') for k in ('target_content', 'handwritten_content'))[:700],
+            slide_number=row['slide_number'], start_sec=row['timestamp_sec'], end_sec=row['timestamp_sec']))
+    catalog = evidence_catalog(slide_metrics, annotation_frames=annotation_frames, chunks=chunks, rows=[
+        row for key in ('slides','segments','visual_assets','annotations') for row in structured[key]])
+    context += '\n' + metadata_context(catalog)
+    prompts=[context]
+    context,trace,options=_deliver_reviewed(lookup,structured["segments"],context,prompts,catalog)
+    try:
+        raw_answer = _call_gemini_answer(context, req.question.strip(), req.conversation_history, resolved_question=question, **options)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"LLM 답변 생성 실패: {exc}") from exc
+    answer = _compact_answer(raw_answer, question, chunks)
+    if _is_refusal_answer(answer):
+        empty=_empty_query_response(answer, raw_answer=raw_answer)
+        empty.reviewed_evidence,empty.prompt_contexts,empty.evidence_metadata=trace,prompts,catalog
+        return empty
+    _review_chunks(stem,chunks,trace)
+    graph = _graph_from_content_structured(structured)
+    return QueryResponse(answer=answer, raw_answer=raw_answer, timestamps=_chunks_to_timestamps(chunks),
+        graph=graph, core_graph=graph, retrieved_chunks=chunks,
+        prompt_contexts=prompts, related_slides=refs, evidence_metadata=catalog, reviewed_evidence=trace)
 
 
 @app.post("/internal/query", response_model=QueryResponse)
@@ -2784,14 +2909,43 @@ async def internal_query(req: InternalQueryRequest) -> QueryResponse:
     if not stem or not raw_question:
         raise HTTPException(status_code=400, detail="stem/question은 비어 있을 수 없습니다.")
 
+    audit = {}
+    plan = None
+    if paired.is_comparison_stem(stem):
+        model = QUERY_OPENAI_MODEL if QUERY_LLM_PROVIDER == "openai" else GEMINI_ANSWER_MODEL
+        plan = comparison_question(question, extract_keywords_from_question, _call_gemini_raw,
+                                   [QUERY_LLM_PROVIDER, model], req.current_slide_number, req.current_scene_number)
+        audit.update(plan_id=plan["plan_id"], plan=plan["info"], writer_ids=[])
+    result = _execute_query(req, question, plan, audit)
+    if plan:
+        result.evidence_metadata["search_audit"] = audit
+    return result
+
+
+def _execute_query(req, question, plan, audit):
+    stem, raw_question = req.stem.strip(), req.question.strip()
+    info = plan["info"] if plan else None
+    numbers = tuple(info["numbers"]) if info else requested_slide_numbers(question)
+    requested_marks = info["marks"] if info else mark_types(question)
+    axis = info["axis"] if info else comparison_axis(question)
+    if not plan and numbers and not requested_marks and not axis:
+        return _answer_numbered_slides(req, question, numbers)
+
     driver = _neo4j_driver()
-    q_type = classify_question(question)
+    use_content = (axis or requested_marks or lecture_focus_mode(question)
+                   or (requested_time_seconds(question) is not None and speech_scoped(question)))
+    # Paired experiments use parameterized graph reads, not fresh model-written Cypher.
+    q_type = "content" if plan or use_content else classify_question(question)
     graph_context = ""
     allowed_ids: set[str] = set()
     timestamps: list[dict] = []
     graph: dict = {"nodes": [], "edges": []}
     selected_items: list[EvidenceItem] = []
+    answer_contract = {}
     raw_rows: list[dict[str, Any]] = []
+    screen_refs = []
+    position_pair = ()
+    slide_metrics = {}
     intent_weights_for_context: dict[str, float] = {"general": 1.0}
 
     try:
@@ -2804,11 +2958,48 @@ async def internal_query(req: InternalQueryRequest) -> QueryResponse:
                     extract_keywords_from_question,
                     _call_gemini_raw,
                     current_slide_number=req.current_slide_number,
+                    answer_contract=answer_contract,
+                    **({"plan": plan} if plan else {}),
                 )
-                if not graph_context.strip():
+                if plan:
+                    audit.update(structured.get("_retrieval_audit", {}))
+                    audit.setdefault("template", "temporal" if info["time"] is not None else
+                                     "focus" if answer_contract.get("lecture_focus") else
+                                     "mark" if structured.get("_mark_lookup") else "content")
+                    audit["retrieved_ids"] = [it.linked_node_id or it.uid for it in selected_items]
+                    if audit["template"] == "slide_visits":
+                        numbers = tuple(audit["resolved_slides"])
+                if axis and (graph_context.strip() or not (structured.get('_utterance_scope') or structured.get('_mark_lookup'))):
+                    position_pair = lookup_pair(session, stem, axis, selected_items,
+                        list(numbers) or ([req.current_slide_number] if req.current_slide_number is not None else []),
+                        requested_time_seconds(question))
+                if not graph_context.strip() and not position_pair:
+                    scope = structured.get('_utterance_scope') or {}
+                    if scope.get('unresolved_quote'):
+                        return _empty_query_response(f"요청 시각 전후 {scope['speech_radius_sec']}초 안에서 "
+                                                     "인용한 말과 일치하는 발화를 하나로 특정할 수 없습니다.")
+                    if structured.get('_mark_lookup'):
+                        return _empty_query_response("요청한 범위에서 해당 종류와 대상에 맞는 표시 기록을 찾지 못했습니다. "
+                                                     "화면에 표시가 없었다는 뜻은 아닙니다.")
                     return _empty_query_response()
+                if position_pair:
+                    ids = {row["annotation_id"] for row in position_pair}
+                    structured["annotations"] = list(position_pair) + [
+                        r for r in structured.get("annotations", []) if r.get("annotation_id") not in ids]
+                    selected_items = _structured_to_items({"annotations": position_pair}) + [
+                        i for i in selected_items if i.linked_node_id not in ids]
                 timestamps = _timestamps_from_content(structured)
                 graph = _graph_from_content_structured(structured)
+                if (not structured.get('_utterance_scope')
+                        and (not requested_marks or {'circle', 'underline', 'arrow'}.intersection(requested_marks))):
+                    anchors = {it.linked_node_id for it in selected_items if it.linked_node_id and
+                               it.linked_node_id.startswith(('segment/', 'annotation/'))}
+                    if anchors:
+                        rows = session.run(SCREEN_QUERY, stem=stem, ids=sorted(anchors), slides=[
+                            f'slide_{int(number):03d}' for number in numbers])
+                        screen_refs = select_screen_evidence(rows, question, anchors,
+                            at=requested_time_seconds(question), slide=None if numbers else req.current_slide_number,
+                            mark_types=requested_marks)
             else:
                 try:
                     iw, _ = infer_intents_json(question, _call_gemini_raw)
@@ -2829,14 +3020,21 @@ async def internal_query(req: InternalQueryRequest) -> QueryResponse:
                 allowed_ids = _collect_ids_from_raw_rows(raw_rows)
                 timestamps = _timestamps_from_structural_rows(raw_rows)
                 graph = _graph_from_structural_rows(raw_rows)
+            review_lookup = reviewed.source_rows(session,stem, [it.linked_node_id for it in selected_items]
+                if q_type=="content" else [r.get("segment_id") for r in raw_rows[:STRUCTURAL_PROMPT_ROWS]])
+            slide_metrics = load_slides(session, stem)
+            annotation_frames = load_annotation_frames(session, stem,
+                [it.linked_node_id for it in selected_items] + [r.get('annotation_id') for r in raw_rows]
+                + [k for ref in screen_refs for k in ref['annotation_ids']])
     finally:
         driver.close()
 
     retrieved_chunks: list[RetrievedChunk] = []
     supporting_chunks: list[RetrievedChunk] = []
-    source_items = _source_items_for_question(question, selected_items)
+    mark_lookup = structured.get('_mark_lookup') if q_type == "content" else None
+    source_items = selected_items if mark_lookup else _source_items_for_question(question, selected_items)
     prompt_contexts: list[str] = []
-    if q_type == "content" and source_items != selected_items:
+    if q_type == "content" and (position_pair or source_items != selected_items):
         graph_context = build_sectioned_context(
             question,
             intent_weights_for_context,
@@ -2848,13 +3046,24 @@ async def internal_query(req: InternalQueryRequest) -> QueryResponse:
             intent_weights_for_context,
             source_items,
             max_chars=900,
+            question=question,
         )
+        if mark_lookup:
+            prompt_contexts.append(mark_lookup['note'])
+        if requested_time_seconds(question) is not None and structured.get("temporal_links"):
+            prefix = ("기준 발화와 필기의 관측 관계(새 획의 시작과 진행은 match_method로 구분; 의미 일치 미검증): " if "_utterance_scope" in structured
+                      else "필기와 발화 관계(의미 일치 미검증). new_during_speech는 발화 중 시작, "
+                           "onset_order는 그 발화에서 시작이 확인된 획의 순서다. 단순 관측 시각이나 자료 번호는 획 순서가 아니다: ")
+            prompt_contexts.append(prefix +
+                                   json.dumps(structured["temporal_links"], ensure_ascii=False))
+    timed_content = q_type == "content" and requested_time_seconds(question) is not None
     if q_type == "content":
         try:
             retrieved_chunks = _evidence_to_retrieved_chunks(stem, source_items)
-            retrieved_chunks = _filter_location_question_chunks(question, source_items, retrieved_chunks)
-            retrieved_chunks = _filter_visual_question_chunks(question, source_items, retrieved_chunks)
-            retrieved_chunks = _filter_chunks_to_topic(question, retrieved_chunks)
+            if not (timed_content or mark_lookup or position_pair):
+                retrieved_chunks = _filter_location_question_chunks(question, source_items, retrieved_chunks)
+                retrieved_chunks = _filter_visual_question_chunks(question, source_items, retrieved_chunks)
+                retrieved_chunks = _filter_chunks_to_topic(question, retrieved_chunks)
         except Exception:
             retrieved_chunks = []
     else:
@@ -2886,21 +3095,134 @@ async def internal_query(req: InternalQueryRequest) -> QueryResponse:
     if q_type != "content":
         prompt_contexts = [context] if context.strip() else []
     context = _augment_answer_context_for_question(context, question)
-    source_mode = _source_mode_for(question, source_items)
-    if _is_visual_list_question(question):
+    for ref in screen_refs:
+        note = screen_prompt(ref)
+        context += '\n' + note
+        prompt_contexts.append(note)
+    if position_pair:
+        note = pair_context(position_pair, axis)
+        context += "\n" + note
+        prompt_contexts.append(note)
+    utterance_scope = structured.get("_utterance_scope") if q_type == "content" else None
+    if utterance_scope:
+        if SCOPE_NOTE not in context:
+            context += "\n" + SCOPE_NOTE
+        prompt_contexts.append(SCOPE_NOTE)
+    catalog = evidence_catalog(slide_metrics, items=source_items, annotation_frames=annotation_frames,
+        question=question if q_type=="content" else None,
+        chunks=retrieved_chunks if q_type!='content' else (), rows=raw_rows, screen_refs=screen_refs)
+    # Keep search metrics in the UI, not as pseudo-evidence in the paired writer.
+    metadata = "" if plan else metadata_context(catalog)
+    if metadata:
+        context += '\n' + metadata
+        prompt_contexts.append(metadata)
+    source_mode = 'default' if mark_lookup else _source_mode_for(question, source_items)
+    raw_answer = None
+    trace = {}
+    if _is_visual_list_question(question) and not mark_lookup:
         answer = _visual_list_answer(source_items)
     else:
         try:
-            answer = _call_gemini_answer(context, raw_question, req.conversation_history, resolved_question=question)
+            paired_screen = next((r for r in screen_refs if r['paired_utterance']),None)
+            answer_options = {'paired_screen': paired_screen} if paired_screen else {}
+            if position_pair:
+                answer_options['position_ids'] = tuple(r['annotation_id'] for r in position_pair)
+            if answer_contract.get("lecture_focus"):
+                note = focus_instruction(answer_contract["lecture_focus"])
+                context += "\n" + note
+                prompt_contexts.append(note)
+            # Importance affects retrieval, not which sources the writer may read.
+            # A missing rank cue must not erase the retrieved context.
+            anchors=[]
+            if q_type=="content":
+                for it in source_items:
+                    sid=it.linked_node_id
+                    if sid not in review_lookup or utterance_scope and sid!=utterance_scope.get("segment_id"):
+                        continue
+                    a=dict(segment_id=sid,types=requested_marks,mark_ids=(mark_lookup or {}).get("ids",[]))
+                    if utterance_scope:
+                        a["permitted"]={r["source_frame_sha256"] for r in reviewed.valid_refs(it.row or {})}
+                    elif timed_content:
+                        sec=requested_time_seconds(question)
+                        a.update(start=sec-30,end=sec+30)
+                    anchors.append(a)
+            else:
+                anchors=[dict(segment_id=r["segment_id"]) for r in raw_rows[:STRUCTURAL_PROMPT_ROWS]
+                         if r.get("segment_id") in review_lookup]
+                for a in anchors:
+                    row=review_lookup[a["segment_id"]]
+                    spoken=row.get("segment_text") or ""
+                    if spoken and spoken not in context:
+                        note=f"[음성 구간] 출처 {a['segment_id']}\n{spoken}"
+                        context+="\n"+note
+                        prompt_contexts.append(note)
+            context,trace,images=_deliver_reviewed(review_lookup,anchors,context,prompt_contexts,catalog,
+                structured.get("_retrieval_audit") if q_type=="content" else None)
+            answer_options.update(images)
+            if plan:
+                instruction = ("각 설명에 실제 사용한 출처 ID를 자료에 적힌 그대로 괄호에 넣는다. "
+                               "시간 범위나 추정한 번호로 ID를 만들지 않는다. 질문의 전제가 근거와 다르면 "
+                               "그 차이를 설명한다. 특정 사례나 장면을 묻는다면 같은 예시인지 맥락을 확인하라. "
+                               "단어나 순서 표현만 같은 다른 예시를 근거로 연결하지 않는다.")
+                if audit.get("slides_at_time"):
+                    instruction += (" 요청 시각에 표시된 화면은 " + ", ".join(audit["slides_at_time"]) +
+                                    "이다. 질문의 제목 표현은 약칭일 수 있다. 화면 내용과 발화를 대조하고 "
+                                    "앞뒤 다른 화면을 그 시각의 화면으로 혼동하지 않는다.")
+                elif info["title_hint"] and not audit.get("resolved_slides"):
+                    instruction += (" 질문 속 제목과 일치하는 화면은 확인되지 않았다. "
+                                    "그 화면을 보았다고 단정하지 말고, 동일한 사례임을 확인할 수 있는 범위만 답한다.")
+                context += "\n" + instruction
+                prompt_contexts.append(instruction)
+                audit["writer_ids"] = [it.linked_node_id or it.uid
+                                       for it in _prompt_ordered_items(intent_weights_for_context, source_items)]
+                direct = audit.get("direct_speech", {})
+                quotes = {r["id"]: r["quote"] for r in direct.get("matches", [])}
+                for part in direct.get("parts", []):
+                    sid = part["winner"]
+                    part["delivered"] = (sid in audit["writer_ids"] and f"출처 {sid}" in context
+                                         and f"직접 답변 원문: {quotes[sid]}" in context)
+                    if not part["delivered"]:
+                        part.setdefault("excluded", "writer_filter" if sid in audit["retrieved_ids"] else "retrieval_filter")
+                audit["writer_context_sha256"] = paired.fingerprint(context)
+                audit["frame_ids"] = sorted((images.get("source_images") or {}).keys())
+            raw_answer = _call_gemini_answer(context, raw_question, req.conversation_history, resolved_question=question,
+                                             **answer_options)
+            answer = render_paired_answer(raw_answer, context) if paired_screen else raw_answer
+            # Review only ordinary text answers. Image, rank and time-bound answers
+            # require their existing specialized scope and validation.
+            if (q_type == "content" and not (paired_screen or position_pair or timed_content or
+                    images.get("source_images") or mark_lookup or answer_contract.get("choose_top_member")
+                    or answer_contract.get("lecture_focus") or screen_refs or req.conversation_history)):
+                check = {}
+                if plan:
+                    audit["coverage_review"] = check
+                else:
+                    catalog["coverage_review"] = check
+                try:
+                    passages = shown_sources(context, source_items, question)
+                    def review_call(payload, guide):
+                        return _call_llm_raw(payload, guide, max_tokens=2048, json_output=True)
+                    answer = review_answer(question, answer, passages, review_call, check)
+                    answer = check_uncited(question, answer, passages, review_call, check)
+                except Exception as exc:
+                    # A failed ancillary request must not erase a valid initial answer.
+                    check.update(status="review_error", error=type(exc).__name__)
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"LLM 답변 생성 실패: {e}") from e
         answer = _compact_answer(answer, question, retrieved_chunks, source_mode=source_mode)
-    if _is_refusal_answer(answer):
+    if _is_refusal_answer(answer) and not mark_lookup:
         retrieved_chunks = []
-        prompt_contexts = []
         timestamps = []
         graph = {"nodes": [], "edges": []}
-    if (
+    if mark_lookup:
+        # Point the playback button at the observed mark, not the start of a nearby slide or speech.
+        anchors = [c for c in retrieved_chunks if c.linked_node_id in mark_lookup['ids']]
+        _, related_slides = temporal_citations(anchors, '')
+    elif timed_content:
+        retrieved_chunks, related_slides = temporal_citations(
+            retrieved_chunks, answer, anchor=(utterance_scope or {}).get("segment_id"),
+            direct={r["annotation_id"] for r in structured.get("temporal_links", [])})
+    elif (
         q_type == "content"
         and source_mode == "default"
         and not _is_location_question(question)
@@ -2929,14 +3251,26 @@ async def internal_query(req: InternalQueryRequest) -> QueryResponse:
             ) and _is_visual_question(question),
             overview_rank=_is_lecture_overview_question(question) or _is_core_content_question(question) or _is_emphasis_overview_question(question),
         )
-    related_slides = _filter_related_slides_to_answer(related_slides, answer, question)
-    related_slides = _ensure_visual_asset_related_slides(related_slides, source_items, question)
-    retrieved_chunks = _align_chunks_to_related_slides(retrieved_chunks, related_slides, question)
-    related_slides = _prune_related_slides(related_slides, retrieved_chunks, question)
-    related_slides = _ensure_visual_asset_related_slides(related_slides, source_items, question)
-    retrieved_chunks = _align_chunks_to_related_slides(retrieved_chunks, related_slides, question)
-    if q_type == "content":
-        retrieved_chunks = _hydrate_chunk_segment_labels(stem, retrieved_chunks, structured)
+    if not (timed_content or mark_lookup or position_pair):
+        related_slides = _filter_related_slides_to_answer(related_slides, answer, question)
+        related_slides = _ensure_visual_asset_related_slides(related_slides, source_items, question)
+        retrieved_chunks = _align_chunks_to_related_slides(retrieved_chunks, related_slides, question)
+        related_slides = _prune_related_slides(related_slides, retrieved_chunks, question)
+        related_slides = _ensure_visual_asset_related_slides(related_slides, source_items, question)
+        retrieved_chunks = _align_chunks_to_related_slides(retrieved_chunks, related_slides, question)
+        if q_type == "content":
+            retrieved_chunks = _hydrate_chunk_segment_labels(stem, retrieved_chunks, structured)
+    if (q_type == "content" and source_items and (source_items[0].row or {}).get('direct_answer_quote')
+            and not _is_refusal_answer(answer)):
+        # Topic/slide filters must not replace the verified lead with a slide-start timestamp.
+        first = _evidence_to_retrieved_chunks(stem, source_items[:1])
+        if first:
+            lead = first[0]
+            retrieved_chunks = first + [c for c in retrieved_chunks if c.linked_node_id != lead.linked_node_id]
+            if lead.slide_number is not None and lead.start_sec is not None:
+                related_slides = [dict(slide_number=lead.slide_number, start_sec=lead.start_sec,
+                                       score=lead.score, label=f"슬라이드 {lead.slide_number}")] + [
+                    r for r in related_slides if r.get('slide_number') != lead.slide_number]
     core_source_items = list(source_items)
     if q_type == "content" and source_mode in {"visual_location", "scene_location", "overview"}:
         seen_uids = {it.uid for it in core_source_items}
@@ -2949,7 +3283,7 @@ async def internal_query(req: InternalQueryRequest) -> QueryResponse:
                 break
     core_graph = (
         {"nodes": [], "edges": []}
-        if _is_refusal_answer(answer)
+        if _is_refusal_answer(answer) and not mark_lookup
         else _build_core_graph(
             stem=stem,
             graph=graph,
@@ -2960,8 +3294,34 @@ async def internal_query(req: InternalQueryRequest) -> QueryResponse:
         )
     )
 
+    if plan:
+        # Presentation filters must not replace the writer's actual sources with
+        # neighbouring speech or drop an explicit citation in a partial answer.
+        retrieved_chunks = _evidence_to_retrieved_chunks(stem, source_items)
+    if _is_refusal_answer(answer) and not plan:
+        screen_refs = []
+    else:
+        _review_chunks(stem,retrieved_chunks,trace)
+    for ref in screen_refs:
+        # Do not append an uncited observation to the model's answer or imply that it used it.
+        ref['jointly_cited'] = jointly_cited(ref, answer)
+        if ref['jointly_cited']:
+            utterance = ref['paired_utterance']
+            if not any(c.linked_node_id == utterance['id'] for c in retrieved_chunks):
+                retrieved_chunks.append(RetrievedChunk(stem=stem, chunk_id=utterance['id'],
+                    linked_node_id=utterance['id'], chunk_type='segment', text=utterance['text'],
+                    start_sec=utterance['start'], end_sec=utterance['end'], slide_number=ref['slide_number']))
+        arrow = ref['annotation_ids'][-1]
+        if not any(c.linked_node_id == arrow for c in retrieved_chunks):
+            retrieved_chunks.append(RetrievedChunk(stem=stem, chunk_id=arrow, linked_node_id=arrow,
+                chunk_type='annotation', text=screen_context(ref), slide_number=ref['slide_number'],
+                start_sec=ref['snapshot_sec']))
     return QueryResponse(
         answer=answer,
+        screen_evidence=screen_refs,
+        reviewed_evidence=trace,
+        raw_answer=raw_answer,
+        evidence_metadata=catalog,
         timestamps=(
             []
             if source_mode in {"visual_location", "scene_location", "overview"} or _is_visual_question(question)

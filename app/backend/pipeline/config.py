@@ -42,6 +42,9 @@ except ImportError:
     Anthropic = None
 
 def _load_pipeline_env() -> None:
+    if os.getenv("GRAPHLEC_EVALUATION_MODE") == "1":
+        # The evaluation launcher supplies an isolated configuration to each worker.
+        return
     env_candidates = [
         find_dotenv(".env", usecwd=True),
         str(Path(__file__).resolve().parents[3] / ".env"),
@@ -78,7 +81,10 @@ DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
 DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
 
 missing_keys: list[str] = []
-if not GEMINI_API_KEY_1:
+if os.getenv("GRAPHLEC_EVALUATION_MODE") == "1":
+    if not OPENAI_API_KEY:
+        missing_keys.append("OPENAI_API_KEY")
+elif not GEMINI_API_KEY_1:
     missing_keys.append("GOOGLE_API_KEY_1 (또는 GOOGLE_API_KEY)")
 if not GROQ_API_KEY:
     missing_keys.append("GROQ_API_KEY")
@@ -93,8 +99,8 @@ if missing_keys:
 # API 클라이언트
 # ──────────────────────────────────────────────────────────────
 
-gemini_client   = genai.Client(api_key=GEMINI_API_KEY_1)  # 비디오 파이프라인용
-gemini_client_2 = genai.Client(api_key=GEMINI_API_KEY_2)  # 오디오 파이프라인용
+gemini_client = genai.Client(api_key=GEMINI_API_KEY_1) if GEMINI_API_KEY_1 else None
+gemini_client_2 = genai.Client(api_key=GEMINI_API_KEY_2) if GEMINI_API_KEY_2 else None
 groq_client     = Groq(api_key=GROQ_API_KEY)
 openai_client   = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY and OpenAI is not None else None
 xai_client      = OpenAI(api_key=XAI_API_KEY, base_url=XAI_BASE_URL) if XAI_API_KEY and OpenAI is not None else None

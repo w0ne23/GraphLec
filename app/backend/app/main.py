@@ -16,34 +16,39 @@ else:
     load_dotenv()
 
 import os
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
+if os.getenv("GRAPHLEC_EVALUATION_MODE") == "1":
+    from app.evaluation import create_app
 
-from app.lifecycle import lifespan, LOCAL_STORAGE_DIR
-from app.routers import jobs, results, recommend
+    app = create_app()
+else:
+    from fastapi import FastAPI
+    from fastapi.middleware.cors import CORSMiddleware
+    from fastapi.staticfiles import StaticFiles
 
-app = FastAPI(lifespan=lifespan)
+    from app.lifecycle import lifespan, LOCAL_STORAGE_DIR
+    from app.routers import jobs, results, recommend
 
-# CORS configuration: Load from environment variable CORS_ORIGINS
-# Defaults to local dev environments
-cors_origins = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000").split(",")
+    app = FastAPI(lifespan=lifespan)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[origin.strip() for origin in cors_origins if origin.strip()],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+    # CORS configuration: Load from environment variable CORS_ORIGINS
+    # Defaults to local dev environments
+    cors_origins = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000").split(",")
 
-# Mount local storage for serving result files
-app.mount("/files", StaticFiles(directory=LOCAL_STORAGE_DIR), name="files")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[origin.strip() for origin in cors_origins if origin.strip()],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
-app.include_router(jobs.router)
-app.include_router(results.router)
-app.include_router(recommend.router)
+    # Mount local storage for serving result files
+    app.mount("/files", StaticFiles(directory=LOCAL_STORAGE_DIR), name="files")
 
-@app.get("/health")
-def health_check():
-    return {"status": "ok"}
+    app.include_router(jobs.router)
+    app.include_router(results.router)
+    app.include_router(recommend.router)
+
+    @app.get("/health")
+    def health_check():
+        return {"status": "ok"}

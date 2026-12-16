@@ -84,7 +84,7 @@ def run_preprocess_pipeline(
     )
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        future_a = executor.submit(helpers.analyze_slide_annotations, args, slides_dir, output_dir)
+        future_a = executor.submit(helpers.analyze_slide_annotations, args, slides_dir, output_dir, transcript_raw_path)
         future_b = executor.submit(
             helpers.process_audio,
             args,

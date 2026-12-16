@@ -9,6 +9,7 @@ Groq Whisper 음성 전사 (무음 구간 사전 감지 기반 청크 분할)
 - 0.6초 이상 무음은 silences로 별도 반환 (slide_classifier 호환)
 
 환경변수:
+- GRAPHLEC_TRANSCRIPT_LANGUAGE    (default: ko)   Source language: ko or en (no translation)
 - TRANSCRIBE_SILENCE_DB           (default: -35)  silencedetect noise 임계값(dB)
 - TRANSCRIBE_SILENCE_MIN_SEC      (default: 0.6)  silences 출력 최소 길이
 - TRANSCRIBE_SILENCE_SPLIT_SEC    (default: 1.5)  청크 분할/드롭 임계값
@@ -32,6 +33,14 @@ SILENCE_SPLIT_SEC   = float(os.getenv("TRANSCRIBE_SILENCE_SPLIT_SEC", "1.5"))
 CHUNK_MAX_SEC       = float(os.getenv("TRANSCRIBE_CHUNK_MAX_SEC",     "180"))
 CHUNK_MIN_SEC       = float(os.getenv("TRANSCRIBE_CHUNK_MIN_SEC",     "30"))
 CHUNK_PAD_SEC       = 0.1  # 청크 양 끝에 100ms padding (어두/어말 보존)
+
+
+def get_transcript_language() -> str:
+    """Read the source language at call time; Korean remains the default."""
+    language = os.getenv("GRAPHLEC_TRANSCRIPT_LANGUAGE", "ko").strip().lower() or "ko"
+    if language not in {"ko", "en"}:
+        raise ValueError("GRAPHLEC_TRANSCRIPT_LANGUAGE must be 'ko' or 'en'.")
+    return language
 
 
 def _safe_float(v, default=0.0):
@@ -324,19 +333,16 @@ def _concat_audio_slices(audio_path: str, ranges: list[tuple[float, float]], chu
 
 # ── Groq 호출 ────────────────────────────────────────────────────
 
-def _call_groq(chunk_path: str) -> Optional[object]:
-    """Groq Whisper API 호출. 실패 시 None."""
-    try:
-        with open(chunk_path, "rb") as f:
-            return groq_client.audio.transcriptions.create(
-                file=(chunk_path, f.read()),
-                model="whisper-large-v3-turbo",
-                language="ko",
-                response_format="verbose_json",
-            )
-    except Exception as e:
-        print(f"    [Groq 오류] {e}")
-        return None
+def _call_groq(chunk_path: str) -> object:
+    """An unavailable transcription is not silence. Propagate failed calls."""
+    language = get_transcript_language()
+    with open(chunk_path, "rb") as f:
+        return groq_client.audio.transcriptions.create(
+            file=(chunk_path, f.read()),
+            model="whisper-large-v3-turbo",
+            language=language,
+            response_format="verbose_json",
+        )
 
 
 def _transcribe_chunks_from_audio(
@@ -358,13 +364,17 @@ def _transcribe_chunks_from_audio(
         chunk_path = base_dir / f"temp_chunk_{label_prefix}{i}.wav"
         time_map = _time_map_for_ranges(ranges)
         label = f"{label_prefix}{i}"
-        if not _concat_audio_slices(audio_path, ranges, chunk_path, base_dir, label):
-            continue
-        p = Path(chunk_path)
-        if not p.exists() or p.stat().st_size == 0:
-            continue
-
-        transcription = _call_groq(str(chunk_path))
+        try:
+            if (not _concat_audio_slices(audio_path, ranges, chunk_path, base_dir, label)
+                    or not chunk_path.exists() or chunk_path.stat().st_size == 0):
+                raise RuntimeError("Missing audio chunk")
+            transcription = _call_groq(str(chunk_path))
+            if getattr(transcription, "segments", None) is None:
+                raise RuntimeError("Missing transcription response")
+        except Exception as exc:
+            raise RuntimeError(f"Incomplete ASR: audio chunk {i+1}/{len(chunks)} failed") from exc
+        finally:
+            chunk_path.unlink(missing_ok=True)
         try:
             from .cost_report import record_audio_call
 
@@ -376,6 +386,7 @@ def _transcribe_chunks_from_audio(
                 "source_span_seconds": ranges[-1][1] - ranges[0][0],
                 "speech_range_count": len(ranges),
                 "speech_ranges": [{"start": s, "end": e} for s, e in ranges],
+                "source_language": get_transcript_language(),
             }
             record_audio_call(
                 stage="stage2b_transcriber",
@@ -386,21 +397,17 @@ def _transcribe_chunks_from_audio(
             )
         except Exception:
             pass
-        if transcription is not None:
-            for seg in transcription.segments:
-                # seg["start"]/seg["end"]는 stitched chunk 내 상대 시간
-                # → 무음 제거 전 audio_path 기준 시간으로 되돌린 뒤 영상 절대 시간으로 변환
-                abs_start = time_offset + _map_stitched_time(float(seg["start"]), time_map)
-                abs_end = time_offset + _map_stitched_time(float(seg["end"]), time_map)
-                words = _normalize_words_mapped(seg.get("words"), time_map, time_offset=time_offset)
-                segments.append({
-                    "start": abs_start,
-                    "end":   max(abs_start, abs_end),
-                    "text":  (seg["text"] or "").strip(),
-                    "words": words,
-                })
-
-        p.unlink(missing_ok=True)
+        # Convert time on the stitched clip back to the original lecture timeline.
+        for seg in transcription.segments:
+            abs_start = time_offset + _map_stitched_time(float(seg["start"]), time_map)
+            abs_end = time_offset + _map_stitched_time(float(seg["end"]), time_map)
+            words = _normalize_words_mapped(seg.get("words"), time_map, time_offset=time_offset)
+            segments.append({
+                "start": abs_start,
+                "end":   max(abs_start, abs_end),
+                "text":  (seg["text"] or "").strip(),
+                "words": words,
+            })
 
     return segments
 
@@ -437,7 +444,7 @@ def transcribe_range(
     audio_path = str(base_dir / f"temp_audio_{int(start_sec)}_{int(end_sec)}.wav")
 
     if not _extract_full_audio(video_path, audio_path, start_sec=start_sec, duration=duration):
-        return {"segments": [], "silences": []}
+        raise RuntimeError(f"Unable to extract audio for ASR: {start_sec}..{end_sec}")
 
     try:
         # 무음 감지 (audio 내 상대 시간)

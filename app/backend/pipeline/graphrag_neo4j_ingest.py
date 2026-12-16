@@ -8,6 +8,7 @@ Segment nodes.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -145,13 +146,13 @@ def _norm_title(value: Any) -> str:
 
 
 def _alias_key(value: Any) -> str:
-    text = _str_cell(value).lower()
-    return re.sub(r"[\W_]+", "", text)
+    # Whitespace variants can be aliases; operators, subscripts and decimal points are data.
+    return _norm_title(value)
 
 
 def _concept_key(value: Any) -> str:
     key = _alias_key(value)
-    for suffix in ("들의", "으로", "에서", "에게", "에는", "은", "는", "이", "가", "을", "를", "의", "들", "s"):
+    for suffix in ("들의", "으로", "에서", "에게", "에는", "은", "는", "이", "가", "을", "를", "의", "들"):
         if len(key) > len(suffix) + 1 and key.endswith(suffix):
             key = key[: -len(suffix)]
             break
@@ -167,7 +168,12 @@ def _split_title_alias(title: Any) -> tuple[str, str | None]:
     match = _TRAILING_ALIAS_RE.match(text)
     if not match:
         return text, None
-    return match.group("head").strip(), match.group("alias").strip()
+    head, alias = match.group("head").strip(), match.group("alias").strip()
+    # A trailing argument, index, tuple, or local qualifier is not a translation.
+    if (_has_hangul(head) == _has_hangul(alias) or "[" in text
+            or not re.fullmatch(r"[a-zA-Z][a-zA-Z \-]+", alias if _has_hangul(head) else head)):
+        return text, None
+    return head, alias
 
 
 def _preferred_canonical_title(title: Any) -> str:
@@ -206,31 +212,12 @@ def _entity_names(row: dict[str, Any]) -> list[str]:
     return names
 
 
-def _char_ngram_counts(text: str, n: int = 3) -> dict[str, int]:
-    clean = _alias_key(text)
-    if len(clean) < n:
-        return {clean: 1} if clean else {}
-    counts: dict[str, int] = {}
-    for i in range(len(clean) - n + 1):
-        gram = clean[i : i + n]
-        counts[gram] = counts.get(gram, 0) + 1
-    return counts
-
-
-def _cosine_counts(a: dict[str, int], b: dict[str, int]) -> float:
-    if not a or not b:
-        return 0.0
-    dot = sum(count * b.get(key, 0) for key, count in a.items())
-    if dot <= 0:
-        return 0.0
-    norm_a = sum(count * count for count in a.values()) ** 0.5
-    norm_b = sum(count * count for count in b.values()) ** 0.5
-    return dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
-
-
 def _semantic_merge_reason(a: dict[str, Any], b: dict[str, Any]) -> str | None:
     a_names = _entity_names(a)
     b_names = _entity_names(b)
+    # Close descriptions are expected for siblings in a table, code or an equation.
+    if any(re.search(r"[^가-힣\s]", name) for name in a_names + b_names):
+        return None
     a_keys = {_concept_key(name) for name in a_names if _concept_key(name)}
     b_keys = {_concept_key(name) for name in b_names if _concept_key(name)}
 
@@ -238,16 +225,6 @@ def _semantic_merge_reason(a: dict[str, Any], b: dict[str, Any]) -> str | None:
         if len(key) >= 3:
             return f"same_normalized_name:{key}"
 
-    a_tu = set(_list_cell(a.get("text_unit_ids")))
-    b_tu = set(_list_cell(b.get("text_unit_ids")))
-    if not (a_tu & b_tu):
-        return None
-
-    a_text = " ".join([*a_names, _str_cell(a.get("description"))])
-    b_text = " ".join([*b_names, _str_cell(b.get("description"))])
-    desc_sim = _cosine_counts(_char_ngram_counts(a_text), _char_ngram_counts(b_text))
-    if desc_sim >= 0.96:
-        return f"shared_text_unit_description_similarity:{desc_sim:.3f}"
     return None
 
 
@@ -436,13 +413,42 @@ def delete_custom_concept_layer_tx(tx, stem: str) -> None:
     tx.run("MATCH (n:Concept {stem: $stem}) DETACH DELETE n", stem=stem)
 
 
-def load_graphrag_layer_tx(tx, stem: str, graphrag_dir: Path) -> dict[str, int]:
+def checked_document(stem: str, graphrag_dir: Path, data: dict):
+    from .fused_to_graphrag_text import comparison_document
+
+    corpus, spans = comparison_document(data)
+    metrics = json.loads((graphrag_dir.parent / "graphrag_index_metrics.json").read_bytes())
+    digest = hashlib.sha256(corpus.encode()).hexdigest()
+    if (metrics.get("status") != "done" or metrics.get("stem") != stem
+            or metrics.get("corpus_sha256") != digest):
+        raise ValueError(f"{stem}: GraphRAG index does not match the comparison document")
+    return corpus, spans, digest
+
+
+def _source_ids(text, corpus, spans):
+    # Only L4 supplies spans. Do not guess which occurrence a repeated passage describes.
+    text = text.strip().strip("\ufffd").strip()
+    if not spans or not text:
+        return [], []
+    start = corpus.find(text)
+    if start < 0 or corpus.find(text, start + 1) >= 0:
+        return [], []
+    end = start + len(text)
+    contained = [(seg, slide) for lo, hi, seg, slide in spans if lo >= start and hi <= end]
+    return sorted({s for _, s in contained if s}), sorted({s for s, _ in contained if s})
+
+
+def load_graphrag_layer_tx(tx, stem: str, graphrag_dir: Path, *, comparison=None) -> dict[str, int]:
     """Load GraphRAG parquet files into the current Neo4j transaction."""
     entities_path = graphrag_dir / "entities.parquet"
     relationships_path = graphrag_dir / "relationships.parquet"
     text_units_path = graphrag_dir / "text_units.parquet"
     communities_path = graphrag_dir / "communities.parquet"
     reports_path = graphrag_dir / "community_reports.parquet"
+    provenance = {}
+    if comparison is not None:
+        corpus, spans, digest = checked_document(stem, graphrag_dir, comparison)
+        provenance = {"evidence_profile": comparison["evidence_profile"], "corpus_sha256": digest}
 
     entities = pd.read_parquet(entities_path)
     relationships = pd.read_parquet(relationships_path)
@@ -459,8 +465,11 @@ def load_graphrag_layer_tx(tx, stem: str, graphrag_dir: Path) -> dict[str, int]:
             continue
         node_id = f"graphrag/text_unit/{gr_id}"
         raw_text = row.get("text")
-        slide_ids = _extract_slide_ids(raw_text)
-        segment_ids = _extract_segment_ids(raw_text)
+        if comparison is not None:
+            slide_ids, segment_ids = _source_ids(_str_cell(raw_text), corpus, spans)
+        else:
+            slide_ids = _extract_slide_ids(raw_text)
+            segment_ids = _extract_segment_ids(raw_text)
         text_unit_slide_map[gr_id] = slide_ids
         text_unit_segment_map[gr_id] = segment_ids
         text_unit_rows.append(
@@ -475,8 +484,9 @@ def load_graphrag_layer_tx(tx, stem: str, graphrag_dir: Path) -> dict[str, int]:
                     "document_id": _str_cell(row.get("document_id")),
                     "entity_ids": _list_cell(row.get("entity_ids")),
                     "relationship_ids": _list_cell(row.get("relationship_ids")),
-                    "slide_ids": slide_ids,
-                    "segment_ids": segment_ids,
+                    **provenance,
+                    **({"slide_ids": slide_ids, "segment_ids": segment_ids}
+                       if comparison is None or spans else {}),
                     "source": "microsoft_graphrag",
                 }
             )
@@ -487,7 +497,7 @@ def load_graphrag_layer_tx(tx, stem: str, graphrag_dir: Path) -> dict[str, int]:
     entity_rows: list[dict[str, Any]] = []
     entity_text_units: list[dict[str, str]] = []
     entity_slides: set[tuple[str, str]] = set()
-    entity_segments: set[tuple[str, str]] = set()
+    entity_segments: dict[tuple[str, str], set[str]] = {}
 
     for row in merged_entities:
         gr_id = _str_cell(row.get("id")).strip()
@@ -506,7 +516,7 @@ def load_graphrag_layer_tx(tx, stem: str, graphrag_dir: Path) -> dict[str, int]:
                 if slide_id not in entity_slide_ids:
                     entity_slide_ids.append(slide_id)
             for seg_id in text_unit_segment_map.get(tu_id, []):
-                entity_segments.add((node_id, seg_id))
+                entity_segments.setdefault((node_id, seg_id), set()).add(tu_id)
                 if seg_id not in entity_segment_ids:
                     entity_segment_ids.append(seg_id)
         entity_rows.append(
@@ -527,8 +537,9 @@ def load_graphrag_layer_tx(tx, stem: str, graphrag_dir: Path) -> dict[str, int]:
                     "merged_entity_count": _int_cell(row.get("merged_entity_count"), 1),
                     "merge_reasons": _list_cell(row.get("merge_reasons")),
                     "text_unit_ids": tu_ids,
-                    "slide_ids": sorted(entity_slide_ids),
-                    "segment_ids": sorted(entity_segment_ids),
+                    **provenance,
+                    **({"slide_ids": sorted(entity_slide_ids), "segment_ids": sorted(entity_segment_ids)}
+                       if comparison is None or spans else {}),
                     "frequency": _int_cell(row.get("frequency")),
                     "degree": _int_cell(row.get("degree")),
                     "source": "microsoft_graphrag",
@@ -638,15 +649,24 @@ def load_graphrag_layer_tx(tx, stem: str, graphrag_dir: Path) -> dict[str, int]:
         )
 
     if entity_segments:
+        # Text-unit co-membership is a retrieval bridge, not an exact mention.
+        entity_segment_rows = [
+            {"entity_id": e, "segment_id": s, "text_unit_ids": sorted(tu_ids)}
+            for (e, s), tu_ids in sorted(entity_segments.items())
+        ]
         tx.run(
             """
             UNWIND $rows AS row
             MATCH (e:GraphRAGEntity {stem: $stem, id: row.entity_id})
             MATCH (seg:Segment {stem: $stem, id: row.segment_id})
-            MERGE (e)-[:GRAPHRAG_MENTIONED_IN_SEGMENT]->(seg)
+            MERGE (e)-[r:GRAPHRAG_MENTIONED_IN_SEGMENT]->(seg)
+            SET r.evidence_scope = 'shared_text_unit',
+                r.semantic_alignment = 'unverified',
+                r.match_method = 'text_unit_segment_marker',
+                r.text_unit_ids = row.text_unit_ids
             """,
             stem=stem,
-            rows=[{"entity_id": e, "segment_id": s} for e, s in sorted(entity_segments)],
+            rows=entity_segment_rows,
         )
         tx.run(
             """
@@ -657,7 +677,7 @@ def load_graphrag_layer_tx(tx, stem: str, graphrag_dir: Path) -> dict[str, int]:
             MERGE (e)-[:GRAPHRAG_APPEARS_IN_SCENE]->(sc)
             """,
             stem=stem,
-            rows=[{"entity_id": e, "segment_id": s} for e, s in sorted(entity_segments)],
+            rows=entity_segment_rows,
         )
 
     text_unit_scene_links = tx.run(
@@ -686,12 +706,16 @@ def load_graphrag_layer_tx(tx, stem: str, graphrag_dir: Path) -> dict[str, int]:
         stem=stem,
     )
 
+    from .json_to_graph_triples import RELATION_TYPES
     rel_rows: list[dict[str, Any]] = []
     for _, row in relationships.iterrows():
         src_id = entity_by_title.get(_norm_title(row.get("source"))) or entity_by_title.get(_alias_key(row.get("source")))
         tgt_id = entity_by_title.get(_norm_title(row.get("target"))) or entity_by_title.get(_alias_key(row.get("target")))
         if not src_id or not tgt_id or src_id == tgt_id:
             continue
+        description = _str_cell(row.get("description"))
+        relation_types = sorted({tag.lower() for tag in re.findall(r"\[([a-zA-Z_]+)\]", description)}
+                                & RELATION_TYPES)
         rel_rows.append(
             _json_props(
                 {
@@ -701,7 +725,8 @@ def load_graphrag_layer_tx(tx, stem: str, graphrag_dir: Path) -> dict[str, int]:
                     "tgt": tgt_id,
                     "source_title": _str_cell(row.get("source")),
                     "target_title": _str_cell(row.get("target")),
-                    "description": _str_cell(row.get("description"))[:4000],
+                    "description": description[:4000],
+                    "relation_types": relation_types,
                     "weight": _float_cell(row.get("weight")),
                     "combined_degree": _int_cell(row.get("combined_degree")),
                     "text_unit_ids": _list_cell(row.get("text_unit_ids")),

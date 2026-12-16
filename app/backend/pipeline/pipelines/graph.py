@@ -59,6 +59,14 @@ def run_graph_pipeline(
         output_dir=output_dir,
     )
     timings["G2 fusion — 데이터 퓨전"] = r5["elapsed"]
+    if getattr(args, "comparison_inputs", None):
+        from ..evidence_profiles import export_inputs
+        r5["comparison"] = export_inputs(
+            Path(r5["fused_path"]), Path(preprocess_result["transcript_raw_path"]),
+            Path(args.comparison_inputs),
+            printed_path=output_dir / f"{Path(args.input).stem}_printed.json",
+            visual_path=Path(textualized_path),
+        )
     notify_stage("graph_fusion", "done")
 
     r6: dict = {}

@@ -1,0 +1,90 @@
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+import unittest
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+from app import evaluation as api
+from pipeline import evaluation as pipeline
+
+
+class ModeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = self.enterContext(TemporaryDirectory())
+        self.store = Path(tmp)
+        self.enterContext(patch.object(api, "STORE", self.store))
+        self.enterContext(patch.dict(os.environ, {key: "test" for key in (
+            "NEO4J_URI", "NEO4J_USER", "NEO4J_PASSWORD", "GROQ_API_KEY", "OPENAI_API_KEY")}))
+        self.path = "/api/evaluation"
+        self.headers = {"Origin": "http://testserver", "X-GraphLec-Evaluation": "1"}
+
+    def client(self):
+        return self.enterContext(TestClient(api.create_app(), headers=self.headers))
+
+    def test_reject_before_spending(self):
+        worker = self.enterContext(patch.object(api, "worker"))
+        client = self.client()
+        url = self.path + "?title=test"
+        self.assertEqual(client.post(url, headers={"Origin": "http://other"}).status_code, 403)
+        self.assertEqual(client.post(url).status_code, 415)
+        bad = client.post(url, content=b"not a video", headers={"Content-Type": "video/mp4"})
+        self.assertEqual(bad.status_code, 422)
+        self.assertEqual(list(self.store.iterdir()), [])
+        worker.assert_not_called()
+
+    def test_upload_retry_and_query(self):
+        calls = []
+
+        async def fake(folder, level=None, question=None):
+            calls.append((folder.name, level, question))
+            if level:
+                return b'{"answer":"test"}'
+            if len(calls) == 1:
+                raise RuntimeError("interrupted")
+            job = api.read(folder / "job.json")
+            job.update(status="ready", levels={lv: {} for lv in api.LEVELS})
+            api.save(folder / "job.json", job)
+
+        self.enterContext(patch.object(api, "worker", fake))
+        self.enterContext(patch.object(api, "validate_video"))
+        client = self.client()
+
+        def wait(status):
+            for _ in range(100):
+                if client.get(self.path).json()[0]["status"] == status:
+                    return
+                time.sleep(.01)
+            self.fail(status)
+
+        res = client.post(self.path + "?title=demo", content=b"video", headers={"Content-Type": "video/mp4"})
+        self.assertEqual(res.status_code, 202)
+        key = res.json()["id"]
+        path = self.path + "/" + key
+        wait("error")
+        question = {"question": "sample"}
+        self.assertEqual(client.post(path + "/ask/L4", json=question).status_code, 409)
+        self.assertEqual(client.post(path + "/retry").status_code, 202)
+        wait("ready")
+        self.assertEqual(client.post(path + "/retry").status_code, 409)
+        self.assertEqual(client.get(path + "/video", headers={"Range": "bytes=1-2"}).content, b"id")
+        self.assertEqual(client.post(path + "/ask/L5", json=question).status_code, 422)
+        for level in api.LEVELS:
+            self.assertEqual(client.post(path + "/ask/" + level, json=question).json()["answer"], "test")
+        self.assertEqual(calls[2:], [(key, lv, "sample") for lv in api.LEVELS])
+
+    def test_reject_wrong_lecture_or_mixed_profiles(self):
+        folder = self.store / "ev-test"
+        (folder / "levels").mkdir(parents=True)
+        path = folder / "levels/manifest.json"
+        profiles = {lv: dict(stem="ev-test-" + lv, structure=lv == "L4", concept_sha256="same")
+                    for lv in api.LEVELS}
+        api.save(path, dict(profiles=profiles))
+        self.assertEqual(pipeline.profiles_for(folder), profiles)
+        for level, changes in (("L1", {"structure": True}), ("L3", {"stem": "other-L3"}),
+                               ("L4", {"concept_sha256": "different"})):
+            with patch.dict(profiles[level], changes):
+                api.save(path, dict(profiles=profiles))
+                with self.assertRaises(ValueError):
+                    pipeline.profiles_for(folder)

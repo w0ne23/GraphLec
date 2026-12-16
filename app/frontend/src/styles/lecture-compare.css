@@ -1,0 +1,59 @@
+.main-layout-content:has(> .lc-shell) {
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+
+.main-layout-content > .lc-shell {
+  flex: none;
+}
+
+.lc-shell {
+  width: min(100%, 1144px);
+  margin-inline: auto;
+  padding: 26px 22px 40px;
+  color: var(--t1);
+}
+
+.lc-header, .lc-level-header, .lc-evidence {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.lc-header { margin-bottom: 18px; }
+.lc-header h1 { margin: 0; font-size: 23px; }
+.lc-header p, .lc-input-type { margin: 4px 0 0; font-size: 13px; color: var(--t3); }
+.lc-shell a { color: var(--blue); font-size: 13px; }
+
+.lc-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; margin-bottom: 16px; }
+.lc-form input, .lc-form button, .lc-error button {
+  border: 1px solid var(--b1);
+  border-radius: 6px;
+  color: inherit;
+  background: var(--panel);
+  font: inherit;
+}
+.lc-form input { width: 100%; padding: 10px 12px; }
+.lc-form button { min-width: 64px; padding: 8px 12px; background: var(--blue); color: white; cursor: pointer; }
+.lc-form button:disabled { background: var(--panel); color: var(--t3); cursor: default; }
+.lc-question { margin: 0 0 12px; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+
+.lc-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.lc-level { min-width: 0; display: flex; flex-direction: column; border: 1px solid var(--b1); border-radius: 8px; background: var(--panel); padding: 12px 14px; }
+.lc-level--graphlec { border-top: 2px solid var(--green); }
+.lc-level-header h2 { display: flex; gap: 8px; align-items: baseline; font-size: 16px; margin: 0; }
+.lc-brand { color: var(--green); font-size: 12px; }
+.lc-answer { min-height: 70px; margin: 12px 0; font-size: 14px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; flex: 1; }
+.lc-evidence { justify-content: flex-start; border-top: 1px solid var(--b1); padding-top: 9px; font-size: 13px; }
+.lc-evidence > span { color: var(--t3); }
+.lc-evidence .lc-time { font-variant-numeric: tabular-nums; }
+.lc-seek { font: inherit; font-weight: 600; color: var(--blue); background: none; border: 0; padding: 3px 0; text-decoration: underline; cursor: pointer; }
+.lc-evidence-video { width: 100%; aspect-ratio: 16 / 9; margin-top: 8px; background: #000; }
+.lc-error button { margin-left: 8px; padding: 4px 8px; cursor: pointer; }
+
+@media (max-width: 650px) {
+  .lc-shell { padding: 16px 12px 28px; }
+  .lc-grid { grid-template-columns: minmax(0, 1fr); }
+}

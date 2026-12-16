@@ -54,7 +54,8 @@
     "semantic_weight": 0.52,
     "intent_weight": 0.33,
     "keyword_weight": 0.15,
-    "emphasis_weight": 0.08
+    "emphasis_weight": 0.08,
+    "max_bonus": 0.25
   },
   "mmr": {
     "lambda_default": 0.78,
@@ -67,7 +68,9 @@
     "lance_pass1_top_k": 40,
     "lance_pass2_top_k": 24,
     "min_strict_lance": 4,
-    "max_lance_in_context": 10
+    "max_lance_in_context": 10,
+    "concept_vector_top_k": 4,
+    "concept_vector_min_cosine": 0.25
   },
   "neo4j_limits": {
     "seg_per_kw": 22,

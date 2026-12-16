@@ -24,6 +24,14 @@ from google import genai
 from dotenv import load_dotenv
 
 from .config import GEMINI_GENERATIVE_MODEL
+from .annotation_aggregation import annotation_aggregates, aggregate_properties
+from .screen_targets import build_screen_targets, endpoints
+from .fusion import (
+    ANNOTATION_PROVENANCE_FIELDS,
+    annotate_evidence_scores,
+    annotation_record_ids,
+    finite_annotation_time,
+)
 load_dotenv()
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -144,7 +152,7 @@ DOMAIN_PROMPT = """
 반드시 domain 값은 위 파이프(|)로 나열한 토큰 중 하나와 정확히 일치해야 한다.
 """
 
-EXTRACTION_PROMPT = """
+_TRIPLE_FORMAT = """
 아래는 강의 전체 내용이다. 도메인: {domain} / {subdomain}
 설명 없이 JSON만 출력.
 
@@ -174,6 +182,10 @@ EXTRACTION_PROMPT = """
   }}
 }}
 
+"""
+
+# Shared by the JSON triple generator and the Microsoft GraphRAG extractor.
+LECTURE_ENTITY_RULES = """
 엔티티 타입 (10가지만 사용):
 - concept   : 추상 개념, 이론, 원리, 분류
 - agent     : 행위 주체, 사람, 집단, 조직, 기관
@@ -194,8 +206,16 @@ EXTRACTION_PROMPT = """
 - 자기 자신과의 관계 제외
 - 상위 개념의 구성 요소·기능·하위 항목은 반드시 개별 엔티티로 분리해서 추출
   예) "마의 효능: 위벽 보호, 소화 촉진" → 기능(X), 위벽 보호(O), 소화 촉진(O) 각각 별도 엔티티
-- 목록·열거 형태로 나오는 항목들은 전부 개별 엔티티로 추출
+- 정의, 기능, 비교, 원인, 작동 과정에서 구별되는 항목은 열거된 경우에도 각각 추출한다.
+- 단순히 표의 각 행, 예시 숫자, 눈금, 장식, 페이지 머리글이라는 이유로 개별 노드를 만들지 않는다.
+  비교에 사용된 값·단위·계산 및 행별 대응은 관련 설명에 보존한다. 수치나 시각 요소 자체가
+  학습 대상인 경우(임계값, 작품의 색채·구도, 개별 회로 신호 등)는 별도로 추출한다.
+- 입력에 없는 정의나 연결을 지식으로 보충하지 않는다. 단어 나열만으로 배치나 연결을 추정하지 않는다.
+- 실제로 같은 대상을 뜻하는 번역·약어·띄어쓰기 변형은 대표 이름 하나로 통합하고 별칭을 설명에 남긴다.
+  서로 다른 변수, 부호, 인덱스, 인수, 객체, 비교 대상은 합치지 않는다. 식별자의 정확한 표기는 설명에 남긴다.
+"""
 
+LECTURE_RELATION_RULES = """
 관계 타입 (아래 16가지만 사용; 다른 문자열 금지):
 is_a, part_of, instance_of, has_attribute,
 prerequisite_of, causes, influences,
@@ -228,7 +248,9 @@ implements, replaces
 - causes vs influences: 직접·강한 인과면 causes, 약하거나 상호·맥락적이면 influences.
 - uses vs applies: 도구·자료 활용은 uses; 이론·규칙의 적용은 applies.
 - illustrates 남용 금지: 명백한 예시·사례 설명일 때만.
+"""
 
+EXTRACTION_PROMPT = _TRIPLE_FORMAT + LECTURE_ENTITY_RULES + LECTURE_RELATION_RULES + """
 mentions 작성 규칙:
 - 각 엔티티가 직접 언급·설명·예시로 다뤄지는 모든 source_id 나열
 - 정확한 단어 일치 불필요, 관련 설명·예시도 포함
@@ -439,8 +461,9 @@ class Preprocessor:
         return ' '.join(keywords)
 
     def _build(self):
+        from .annotation_graph_ids import annotation_ids
         seg_idx = 0
-        ann_idx = 0
+        ids = annotation_ids(self.slides)
 
         for slide in self.slides:
             sid = slide['slide_id']
@@ -457,6 +480,9 @@ class Preprocessor:
             self.scene_data[scene_id] = {
                 'slide_id':       sid,
                 'scene_number':   scene_number,
+                'scene_index':    slide.get('scene_index'),
+                'slide_visit_order': slide.get('slide_visit_order'),
+                'slide_is_revisit': slide.get('slide_is_revisit'),
                 'start':          slide.get('start_sec'),
                 'end':            slide.get('end_sec'),
                 'slide_number':   slide.get('slide_number'),
@@ -492,14 +518,15 @@ class Preprocessor:
                     'emphasis_score': ctx.get('emphasis_score', {}),
                 }
 
-            for ann in slide.get('annotations_summary', []):
-                ann_id = f'annotation/{ann_idx:04d}'
+            annotations = [{**ann, 'slide_id': sid, 'scene_id': scene_id}
+                           for ann in slide.get('annotations_summary', [])]
+            for ann in annotate_evidence_scores(annotations):
+                ann_id = next(ids)
                 # scene_id 보존 — _build_annotations에서 재계산 없이 직접 참조
                 self.annot_data[ann_id] = {**ann, 'slide_id': sid, 'scene_id': scene_id}
-                ann_idx += 1
 
         logger.info(f"✓ 전처리 완료: slide {len(self.slides)}개, "
-                    f"segment {seg_idx}개, annotation {ann_idx}개")
+                    f"segment {seg_idx}개, annotation {len(self.annot_data)}개")
 
 
 # ============================================================================
@@ -537,13 +564,22 @@ class StructureLayerBuilder:
         self.c   = collector
         self.cfg = config
         self.vid = f'lecture_video/{config.stem}'
+        self.annotation_aggregates = annotation_aggregates(getattr(pre, 'annot_data', {}).values())
 
     def build(self):
+        if not self.pre.unique_slides and not self.pre.segment_data and not self.pre.annot_data:
+            return
         self._build_root()
         self._build_slides()
         self._build_scenes()
         self._build_segments()
         self._build_annotations()
+        build_screen_targets(self.pre.annot_data, self.c)
+        self._build_temporal_annotation_links()
+        self._build_deictic_candidate_links()
+        from .reviewed_screen import reviewed_edges
+        for triple in reviewed_edges(self.pre.segment_data, self.pre.annot_data):
+            self.c.add(*triple)
         logger.info("✓ 구조 레이어 완료")
 
     def _build_root(self):
@@ -563,6 +599,7 @@ class StructureLayerBuilder:
             )
             self.c.add(self.vid, 'HAS_SLIDE', sid)
             self.c.add(sid, 'type', 'Slide', {
+                **aggregate_properties('slide', slide, self.annotation_aggregates['slide'].get(sid)),
                 'slide_number': slide.get('slide_number'),
                 'title':        slide.get('title', ''),
                 'slide_text':   slide.get('slide_text', ''),
@@ -610,12 +647,16 @@ class StructureLayerBuilder:
             self.c.add(scene_id, 'type', 'Scene', {
                 'source_slide_id': sid,
                 'scene_number':    data.get('scene_number'),
+                'scene_index':     data.get('scene_index'),
+                'slide_visit_order': data.get('slide_visit_order'),
+                'slide_is_revisit': data.get('slide_is_revisit'),
                 'slide_number':    data.get('slide_number'),
                 'start_sec':       data['start'],
                 'end_sec':         data['end'],
                 'role':            data.get('role'),
                 'emphasis_total':  data.get('emphasis_total', 0.0),
                 'emphasis_score':  data.get('emphasis_score', {}),
+                **aggregate_properties('scene', data, self.annotation_aggregates['scene'].get(scene_id)),
             })
         """Context 노드 생성 (발화 문맥 묶음, Scene 내부)"""
         for context_id, data in self.pre.context_data.items():
@@ -636,12 +677,25 @@ class StructureLayerBuilder:
         """segment → Segment 노드 + Context에 HAS_SEGMENT 연결"""
         for seg_id, data in self.pre.segment_data.items():
             self.c.add(data['context_id'], 'HAS_SEGMENT', seg_id)
-            self.c.add(seg_id, 'type', 'Segment', {
+            props = {
                 'start':    data['start'],
                 'end':      data['end'],
                 'text':     data['text'],
                 'stressed': data.get('stressed', False),
-            })
+                'audio_scope': data.get('audio_scope'),
+                'scene_id': data['scene_id'],
+                'slide_id': data['slide_id'],
+                'context_id': data['context_id'],
+                'context_index': data.get('context_index'),
+                'audio_emphasis': data.get('audio_emphasis', {}),
+            }
+            if 'deictic_target' in data:
+                props['deictic_target'] = data['deictic_target']
+            if data.get('deictic_mentions'):
+                props['deictic_mentions'] = data['deictic_mentions']
+            if data.get('deictic_screen'):
+                props['deictic_screen'] = data['deictic_screen']
+            self.c.add(seg_id, 'type', 'Segment', props)
 
     def _build_annotations(self):
         """annotation_summary → AnnotationEmphasis 노드 + Scene에 HAS_ANNOTATION 연결
@@ -654,12 +708,165 @@ class StructureLayerBuilder:
                 'score':          data.get('score', 0.0),
                 'confidence':     data.get('confidence'),
                 'timestamp_sec':  data.get('timestamp_sec'),
+                'scene_id':       data['scene_id'],
+                'slide_id':       data.get('slide_id'),
             }
             if data.get('bbox'):
                 props['bbox'] = data['bbox']
             if data.get('handwritten_content'):
                 props['handwritten_content'] = data['handwritten_content']
+            for key in ANNOTATION_PROVENANCE_FIELDS:
+                if key in data and (key != 'screen_link' or endpoints(data)):
+                    props[key] = data[key]
             self.c.add(ann_id, 'type', 'AnnotationEmphasis', props)
+
+    def _build_temporal_annotation_links(self):
+        """Link same-scene observations within speech, without claiming semantic alignment."""
+        from .ink_before_speech import gap_decisions, RELATION, precise_onset, ordered_onsets
+        from .ink_growth import growth_during
+        for aid, result in gap_decisions(self.pre.segment_data,self.pre.annot_data).items():
+            if result['reason']=='matched':
+                self.c.add(result['segment_id'],RELATION,aid,{
+                    **{k:result[k] for k in ('onset_lo','onset_hi','speech_start','gap_sec','named_target')},
+                    'match_method':'ink_before_named_speech','semantic_alignment':'target_named_not_intent_verified'})
+        by_scene = {}
+        for ann_id, data in self.pre.annot_data.items():
+            time = finite_annotation_time(data.get('timestamp_sec'))
+            scene = data.get('scene_id')
+            if scene and time is not None:
+                by_scene.setdefault(scene, []).append((ann_id, time, data))
+
+        intervals = {}
+        for sid, s in self.pre.segment_data.items():
+            a,b = finite_annotation_time(s.get('start')),finite_annotation_time(s.get('end'))
+            if a is not None and b is not None and a<b:
+                intervals.setdefault(s.get('scene_id'),[]).append((sid,a,b))
+        for seg_id, segment in self.pre.segment_data.items():
+            start = finite_annotation_time(segment.get('start'))
+            end = finite_annotation_time(segment.get('end'))
+            if start is None or end is None or end <= start:
+                continue
+            starts = []
+            for aid, _, mark in by_scene.get(segment.get('scene_id'), []):
+                bounds = precise_onset(mark)
+                if bounds is None:
+                    continue
+                lo, hi = bounds
+                if start <= lo and hi < end and not any(
+                        sid != seg_id and a < hi and lo < b for sid,a,b in intervals[segment.get('scene_id')]):
+                    starts.append((aid, lo, hi, mark.get('evidence_event_id')))
+            order = ordered_onsets(starts)
+            new_ink = {aid: (lo, hi) for aid,lo,hi,_ in starts}
+            for ann_id, time, annotation in by_scene.get(segment.get('scene_id'), []):
+                growth = growth_during(annotation, start, end, [(a,b) for sid,a,b in intervals[segment['scene_id']]
+                                       if sid != seg_id]) if annotation.get('ink_growth_method') else None
+                if growth:
+                    self.c.add(seg_id, 'INK_GROWS_DURING', ann_id, {
+                        'growth_lo': growth[0], 'growth_hi': growth[1], 'method': annotation['ink_growth_method'],
+                        'semantic_alignment': 'unverified'})
+                if ann_id in new_ink:
+                    lo, hi = new_ink[ann_id]
+                    self.c.add(seg_id, 'NEW_INK_DURING', ann_id, {
+                        'onset_lo': lo, 'onset_hi': hi, 'method': annotation['ink_onset_method'],
+                        **({'onset_order': order[ann_id], 'onset_count': len(order)} if order else {}),
+                        'semantic_alignment': 'unverified'})
+                if start <= time <= end:
+                    self.c.add(seg_id, 'TEMPORALLY_OVERLAPS', ann_id, {
+                        'match_method': 'same_scene_observed_point_within_segment',
+                        'annotation_observed_sec': time,
+                        'segment_start_sec': start,
+                        'segment_end_sec': end,
+                        'offset_from_segment_start_sec': round(time - start, 6),
+                        'annotation_timing_basis': annotation.get('timing_basis') or 'unspecified',
+                        'semantic_alignment': 'unverified',
+                        'temporal_basis': 'observed_point',
+                        'interval_bounds': 'closed',
+                        'scene_id': segment.get('scene_id'),
+                        'annotation_id': annotation.get('annotation_id'),
+                        'evidence_event_id': annotation.get('evidence_event_id'),
+                    })
+
+    def _build_deictic_candidate_links(self):
+        """Resolve candidate identities only; proximity does not resolve semantics."""
+        by_scene = {}
+        for ann_id, annotation in self.pre.annot_data.items():
+            by_scene.setdefault(annotation.get('scene_id'), []).append((ann_id, annotation))
+        for seg_id, segment in self.pre.segment_data.items():
+            target = segment.get('deictic_target')
+            scene_id = segment.get('scene_id')
+            if not scene_id or not isinstance(target, dict):
+                continue
+            candidates = target.get('candidates', [target])
+            if not isinstance(candidates, list):
+                continue
+            for rank, candidate in enumerate(candidates, start=1):
+                if not isinstance(candidate, dict):
+                    continue
+                if candidate.get('scene_id') not in (None, scene_id):
+                    continue
+                records = annotation_record_ids(candidate)
+                identifiers = {key: candidate[key] for key in ('annotation_id', 'evidence_event_id')
+                               if candidate.get(key)}
+                if identifiers or records:
+                    identity_method = 'same_scene_exact_provenance'
+                    matches = [
+                        (ann_id, annotation)
+                        for ann_id, annotation in by_scene.get(scene_id, [])
+                        if all(annotation.get(key) == value for key, value in identifiers.items())
+                        and (not records or annotation_record_ids(annotation) == records)
+                    ]
+                else:
+                    identity_method = 'same_scene_exact_type_text_time'
+                    observed = finite_annotation_time(candidate.get('timestamp_sec'))
+                    text = candidate.get('target_content')
+                    annotation_type = candidate.get('annotation_type')
+                    if observed is None or not isinstance(text, str) or not text.strip() or not annotation_type:
+                        continue
+                    matches = [
+                        (ann_id, annotation)
+                        for ann_id, annotation in by_scene.get(scene_id, [])
+                        if annotation.get('type') == annotation_type
+                        and annotation.get('target_content') == text
+                        and finite_annotation_time(annotation.get('timestamp_sec')) == observed
+                        and (not candidate.get('bbox') or candidate['bbox'] == (
+                            annotation.get('target_bbox') or annotation.get('annotation_bbox') or annotation.get('bbox')
+                        ))
+                    ]
+                # Unknown, conflicting, or non-unique IDs stay properties, not guessed edges.
+                if len(matches) != 1:
+                    continue
+                ann_id, annotation = matches[0]
+                ref = target.get("grounded_referent") or {}
+                corroboration = {}
+                if ref.get("annotation_id") == candidate.get("annotation_id") and ref.get("supporting_speech"):
+                    witnesses = ref["supporting_speech"]
+                    if all((witness := self.pre.segment_data.get(w.get("segment_id"))) and
+                           witness.get("scene_id")==scene_id and w["segment_id"]!=seg_id and
+                           w.get("quote") and w["quote"] in witness["text"] for w in witnesses):
+                        corroboration = {"inference_basis":ref["basis"],
+                                         "support_segment_ids":[w["segment_id"] for w in witnesses]}
+                self.c.add(seg_id, 'DEICTIC_CANDIDATE', ann_id, {
+                    **corroboration,
+                    'match_method': candidate.get('match_method') or target.get('match_method') or 'provided_candidate',
+                    **({'deixis_policy': target['policy'],
+                        'evidence_time_sec': candidate.get('evidence_time_sec'),
+                        'new_stroke_during_speech': candidate.get('new_stroke_during_speech'),
+                        'lexical_support': candidate.get('lexical_support')}
+                       if target.get('policy') else {}),
+                    'identity_match_method': identity_method,
+                    'confidence': candidate.get('confidence'),
+                    'confidence_basis': 'annotation_detection_not_reference_resolution',
+                    'semantic_alignment': 'unverified',
+                    'resolution_status': ('inferred' if (target.get('grounded_referent') or {}).get('annotation_id')
+                                          and target['grounded_referent']['annotation_id'] == candidate.get('annotation_id')
+                                          else 'candidate'),
+                    'candidate_rank': rank,
+                    'scene_id': scene_id,
+                    'annotation_id': annotation.get('annotation_id'),
+                    'evidence_event_id': annotation.get('evidence_event_id'),
+                    'record_ids': annotation_record_ids(annotation),
+                    'annotation_observed_sec': finite_annotation_time(annotation.get('timestamp_sec')),
+                })
 
 # ============================================================================
 #  개념 레이어 빌더 (Gemini)
@@ -672,7 +879,6 @@ class ConceptLayerBuilder:
         self.c          = collector
         self.cfg        = config
         self.normalizer = ConceptNormalizer()
-        self.client     = genai.Client(api_key=config.google_api_key)
 
     def build(self):
         content = self._build_full_content()
@@ -695,7 +901,7 @@ class ConceptLayerBuilder:
         relations_raw: List[Dict]         = result.get('relations', [])
         mentions_raw: Dict[str, List[str]] = result.get('mentions', {})
 
-        logger.info(f"  Gemini 반환: entities={len(entities_raw)}, "
+        logger.info(f"  모델 반환: entities={len(entities_raw)}, "
                     f"relations={len(relations_raw)}, "
                     f"mentions_entries={len(mentions_raw)}")
 
@@ -769,6 +975,9 @@ class ConceptLayerBuilder:
             title = slide.get('title', '')
             lines.append(f'\n--- {sid}: {title} ---')
             lines.append(f'[{sid}] {title}')
+            slide_text = str(slide.get('slide_text') or '').strip()
+            if slide_text:
+                lines.append(f'[{sid}] {slide_text}')
 
             # 강조 키워드도 슬라이드 소스로 추가
             for kw_entry in slide.get('emphasized_keywords', []):
@@ -787,22 +996,28 @@ class ConceptLayerBuilder:
 
     def _call_gemini(self, prompt: str) -> Optional[Dict]:
         try:
-            response = self.client.models.generate_content(
-                model=self.cfg.gemini_model, contents=prompt
+            from .config import get_openai_client
+            client = get_openai_client()
+            if client is None:
+                raise RuntimeError("OPENAI_API_KEY is required for graph extraction")
+            model = os.getenv("GRAPHLEC_GRAPH_EXTRACTION_MODEL", "gpt-6-luna")
+            response = client.chat.completions.create(
+                model=model, messages=[{"role": "user", "content": prompt}],
+                response_format={"type": "json_object"}, max_completion_tokens=16384,
             )
             try:
                 from .cost_report import record_model_call
 
                 record_model_call(
                     stage="stage6_graph_triples",
-                    provider="google",
-                    model=self.cfg.gemini_model,
+                    provider="openai",
+                    model=model,
                     response=response,
                     prompt_chars=len(prompt),
                 )
             except Exception:
                 pass
-            text = response.text
+            text = response.choices[0].message.content or ""
             if '```json' in text:
                 text = text.split('```json')[1].split('```')[0]
             elif '```' in text:
@@ -817,14 +1032,14 @@ class ConceptLayerBuilder:
             logger.error(f"  ✗ JSON 파싱 실패: {e}")
             try:
                 logger.error(
-                    f"  ✗ 실패 지점 전후: {response.text[max(0, e.pos-100):e.pos+100]!r}"
+                    f"  ✗ 실패 지점 전후: {text[max(0, e.pos-100):e.pos+100]!r}"
                 )
             except Exception:
                 pass
-            return None
+            raise
         except Exception as e:
-            logger.error(f"  ✗ Gemini 호출 실패: {e}")
-            return None
+            logger.error(f"  ✗ Graph extraction model call failed: {e}")
+            raise
 
     def resolve_domain(self, content: str) -> Tuple[str, str]:
         if self.cfg.domain:
@@ -873,6 +1088,10 @@ class GraphPipeline:
 
     @staticmethod
     def _merge_slide_level_fields(fused: Dict) -> list[Dict]:
+        from .fused_to_graphrag_text import BASELINES, comparison_document
+        if fused.get("evidence_profile") in BASELINES:
+            comparison_document(fused)
+            return []
         if not fused.get('scenes') and fused.get('slides'):
             slides = []
             for slide in fused.get('slides') or []:
@@ -925,6 +1144,10 @@ class GraphPipeline:
         print('\n[Step 1] 데이터 로드')
         with open(cfg.fused_path, encoding='utf-8') as f:
             fused = json.load(f)
+        from .fused_to_graphrag_text import BASELINES, comparison_document
+        if fused.get("evidence_profile") in BASELINES:
+            comparison_document(fused)
+            return
         slides = self._merge_slide_level_fields(fused)
         logical_slide_count = len({
             slide.get('slide_number')
@@ -937,8 +1160,9 @@ class GraphPipeline:
         print('\n[Step 2] 전처리')
         pre = Preprocessor(slides)
         collector = TripleCollector()
-        concept_builder = ConceptLayerBuilder(pre, collector, cfg)
-        domain_content = concept_builder._build_full_content()
+        # In a comparison, Microsoft GraphRAG is the sole concept engine at every level.
+        concept_builder = None if fused.get("evidence_profile") == "L4" else ConceptLayerBuilder(pre, collector, cfg)
+        domain_content = concept_builder._build_full_content() if concept_builder else ""
         if domain_content.strip():
             domain, subdomain = concept_builder.resolve_domain(domain_content)
             logger.info(f"✓ 도메인 확정: {domain} / {subdomain}")
@@ -951,8 +1175,9 @@ class GraphPipeline:
         logger.info(f"✓ 구조 트리플: {struct_count}개")
 
         # ── 개념 레이어 ───────────────────────────────────────────────────────
-        print('\n[Step 4] 개념 레이어 생성 (Gemini)')
-        concept_builder.build()
+        if concept_builder:
+            print('\n[Step 4] 개념 레이어 생성 (OpenAI)')
+            concept_builder.build()
         concept_count = len(collector.triples) - struct_count
         logger.info(f"✓ 개념 트리플: {concept_count}개")
 
@@ -990,6 +1215,8 @@ def main():
     parser.add_argument('--slides_dir', default='output_slides',    help='슬라이드 디렉토리')
     parser.add_argument('--title',      default='강의',              help='강의 제목')
     parser.add_argument('--model',      default=GEMINI_GENERATIVE_MODEL)
+    parser.add_argument('--domain', default='', help='Use a fixed lecture domain instead of inferring it')
+    parser.add_argument('--subdomain', default='', help='Use a fixed lecture subdomain')
     args = parser.parse_args()
 
     cfg = Config(
@@ -998,14 +1225,15 @@ def main():
         slides_dir    = Path(args.slides_dir),
         lecture_title = args.title,
         gemini_model  = args.model,
+        domain        = args.domain,
+        subdomain     = args.subdomain,
     )
 
     if not cfg.fused_path.exists():
         print(f'❌ fused 파일 없음: {cfg.fused_path}')
         return
-    if not cfg.google_api_key:
-        print('❌ GOOGLE_API_KEY 환경변수가 설정되지 않았습니다')
-        return
+    if not os.getenv('OPENAI_API_KEY'):
+        raise RuntimeError('OPENAI_API_KEY 환경변수가 설정되지 않았습니다')
 
     GraphPipeline(cfg).run()
 
