@@ -34,6 +34,8 @@ import logging
 import time
 from io import BytesIO
 from pathlib import Path
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional, Tuple
 from dataclasses import dataclass
 from PIL import Image
@@ -83,6 +85,8 @@ class Config:
     gemini_model: str = GEMINI_GENERATIVE_MODEL
     max_retries: int = 3
     retry_delay: float = 5.0
+    # 동시에 처리할 고유 슬라이드 수. 1이면 순차 처리. 요청 한도(429)에 걸리면 줄일 것.
+    workers: int = max(1, int(os.getenv("GRAPHLEC_SLIDE_TEXTUALIZER_WORKERS", "4")))
     # 출력 토큰 상한. 첫 상한은 일반 슬라이드가 충분히 들어가는 수준으로 두고,
     # 잘리면 원인에 따라 재시도한다 (T1Extractor._call_model 참고).
     #   - 반복 출력으로 잘림 → 상한을 올리지 않고 간략 모드로 재시도 (반복이 길어지며 낭비되는 것 방지)
@@ -1604,61 +1608,106 @@ class T1Extractor:
         slide.pop("t1_extraction_failed", None)
         slide.pop("t1_extraction_error", None)
 
-    def extract_batch(self, slides: List[Dict]) -> List[Dict]:
-        unique_slides = len({s.get("slide_canonical_number", s["slide_number"]) for s in slides})
+    def _extract_parallel(self, targets: List[Dict], label: str) -> None:
+        """targets 슬라이드들을 동시에 추출한다 (각 슬라이드 dict를 제자리에서 채움).
+
+        FatalAPIError(인증/크레딧/권한)가 나면 아직 시작하지 않은 작업은 취소하고 즉시 다시 던진다.
+        """
+        if not targets:
+            return
+        workers = max(1, min(int(self.config.workers or 1), len(targets)))
+        if workers == 1:
+            for i, slide in enumerate(targets, start=1):
+                self.extract(slide)
+                self._log_extracted(slide, i, len(targets), label)
+            return
+
+        stop = threading.Event()
+
+        def run(slide: Dict) -> Dict:
+            if stop.is_set():
+                return slide
+            return self.extract(slide)
+
+        done = 0
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="t1") as pool:
+            futures = {pool.submit(run, slide): slide for slide in targets}
+            try:
+                for future in as_completed(futures):
+                    future.result()  # FatalAPIError는 여기서 올라온다
+                    done += 1
+                    self._log_extracted(futures[future], done, len(targets), label)
+            except FatalAPIError:
+                stop.set()
+                for f in futures:
+                    f.cancel()
+                raise
+
+    @staticmethod
+    def _log_extracted(slide: Dict, done: int, total: int, label: str) -> None:
+        if slide.get("t1_extraction_failed"):
+            return  # 실패 로그는 extract()에서 이미 남김
         logger.info(
-            f"Extracting t1 from {len(slides)} scenes "
-            f"(unique slides: {unique_slides})..."
+            f"  [{label} {done}/{total}] Scene {slide.get('scene_number')} "
+            f"(slide {T1Extractor._slide_cache_key(slide)}) "
+            f"[{slide.get('text_source', 'base')}]: "
+            f"t1={len(slide.get('t1') or '')} chars, "
+            f"structure={len(slide.get('t1_structure') or '')} chars, "
+            f"visual_assets={len(slide.get('visual_assets', []))}개, "
+            f"slide_emphasis={len(slide.get('slide_emphasis', []))}개"
         )
 
-        # 성공한 결과만 캐시한다. 실패한 슬라이드를 캐시하면 같은 슬라이드를 다시 방문한
-        # 장면까지 빈 결과가 복사되기 때문.
-        cache: Dict[int, Dict] = {}
-        for i, slide in enumerate(slides):
+    def extract_batch(self, slides: List[Dict]) -> List[Dict]:
+        """장면 목록을 텍스트화한다.
+
+        같은 슬라이드(slide_canonical_number)를 다시 보여주는 장면은 한 번만 추출하고 결과를 복사한다.
+        고유 슬라이드들은 config.workers개씩 동시에 추출한다.
+        """
+        # 슬라이드별 장면 묶기 (장면 순서 유지). 영상 장면은 API 호출이 없으므로 바로 처리.
+        groups: Dict[int, List[Dict]] = {}
+        for slide in slides:
             if slide.get("scene_type") == "video":
                 self.extract(slide)
-                logger.info(
-                    f"  [{i+1}/{len(slides)}] Scene {slide['scene_number']} "
-                    "(video, textualization skipped)"
-                )
                 continue
+            groups.setdefault(self._slide_cache_key(slide), []).append(slide)
 
-            cache_key = self._slide_cache_key(slide)
-            if cache_key in cache:
-                cached = cache[cache_key]
-                self._apply_cache(slide, cached)
-                logger.info(
-                    f"  [{i+1}/{len(slides)}] Scene {slide['scene_number']} "
-                    f"(slide {cache_key}, cached from scene {cached['representative_scene_number']})"
-                )
-                continue
+        logger.info(
+            f"Extracting t1 from {len(slides)} scenes "
+            f"(unique slides: {len(groups)}, workers: {min(self.config.workers, max(1, len(groups)))})..."
+        )
 
-            self.extract(slide)
-            if slide.get("t1_extraction_failed"):
-                continue
-            cache[cache_key] = self._to_cache(slide)
-            logger.info(
-                f"  [{i+1}/{len(slides)}] Scene {slide['scene_number']} "
-                f"(slide {cache_key}) "
-                f"[{slide.get('text_source', 'base')}]: "
-                f"t1={len(slide['t1'])} chars, "
-                f"structure={len(slide['t1_structure'])} chars, "
-                f"visual_assets={len(slide.get('visual_assets', []))}개, "
-                f"slide_emphasis={len(slide.get('slide_emphasis', []))}개"
-            )
+        # 1차: 슬라이드마다 첫 장면을 대표로 추출
+        self._extract_parallel([scenes[0] for scenes in groups.values()], "t1")
 
-        # 실패한 슬라이드는 끝에서 한 번 더 시도 (일시적인 오류/깨진 응답 대비)
-        failed = [s for s in slides if s.get("t1_extraction_failed")]
-        if failed:
-            logger.warning(f"  ↻ 추출 실패 {len(failed)}개 장면 재시도")
-            for slide in failed:
-                cache_key = self._slide_cache_key(slide)
-                if cache_key in cache:
-                    self._apply_cache(slide, cache[cache_key])
-                    continue
-                self.extract(slide)
+        # 2차: 실패한 슬라이드는 한 번 더 시도 (일시적인 오류/깨진 응답 대비).
+        # 같은 슬라이드의 다른 장면이 있으면 그 장면으로, 없으면 같은 장면으로 다시 시도한다.
+        source: Dict[int, Dict] = {}
+        retry_targets: List[Dict] = []
+        for key, scenes in groups.items():
+            if not scenes[0].get("t1_extraction_failed"):
+                source[key] = scenes[0]
+            else:
+                retry_targets.append(scenes[1] if len(scenes) > 1 else scenes[0])
+        if retry_targets:
+            logger.warning(f"  ↻ 추출 실패 {len(retry_targets)}개 슬라이드 재시도")
+            self._extract_parallel(retry_targets, "retry")
+            for slide in retry_targets:
                 if not slide.get("t1_extraction_failed"):
-                    cache[cache_key] = self._to_cache(slide)
+                    source[self._slide_cache_key(slide)] = slide
+
+        # 결과를 같은 슬라이드의 나머지 장면에 복사
+        for key, scenes in groups.items():
+            src = source.get(key)
+            if src is None:
+                error = next((s.get("t1_extraction_error") for s in scenes if s.get("t1_extraction_error")), None)
+                for scene in scenes:
+                    scene["t1_extraction_failed"] = True
+                    scene["t1_extraction_error"] = error
+                continue
+            cached = self._to_cache(src)
+            for scene in scenes:
+                if scene is not src:
+                    self._apply_cache(scene, cached)
 
         still_failed = [s for s in slides if s.get("t1_extraction_failed")]
         if still_failed:
