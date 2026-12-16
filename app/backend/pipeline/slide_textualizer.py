@@ -730,6 +730,36 @@ class SlideLoader:
 #  t1 추출기 (Gemini Vision)                                                    #
 # ============================================================================ #
 
+class FatalAPIError(RuntimeError):
+    """인증 실패/크레딧 소진/권한 없음처럼 재시도해도 소용없는 API 오류.
+
+    이 오류가 나면 나머지 슬라이드도 모두 같은 이유로 실패하므로 즉시 중단한다.
+    (중단하지 않으면 빈 결과가 저장되고, 다음 실행에서 이미 완료된 단계로 보고 건너뛴다)
+    """
+
+
+_FATAL_STATUS_CODES = {401, 402, 403}
+
+
+def _api_status_code(exc: Exception) -> Optional[int]:
+    """OpenAI(status_code) / google-genai(code) 예외에서 HTTP 상태 코드를 꺼낸다."""
+    for attr in ("status_code", "code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int):
+            return value
+    response = getattr(exc, "response", None)
+    value = getattr(response, "status_code", None)
+    return value if isinstance(value, int) else None
+
+
+def _raise_if_fatal(exc: Exception, provider: str) -> None:
+    code = _api_status_code(exc)
+    if code in _FATAL_STATUS_CODES:
+        raise FatalAPIError(
+            f"{provider} API 오류 {code} — 인증/크레딧/권한 문제로 재시도하지 않고 중단합니다: {exc}"
+        ) from exc
+
+
 class T1Extractor:
     """슬라이드 base 이미지 → t1 (원본 텍스트) + t1_structure 추출"""
 
@@ -808,6 +838,7 @@ class T1Extractor:
                 truncated = getattr(choice, "finish_reason", None) == "length"
                 return (choice.message.content or "").strip(), truncated
             except Exception as e:
+                _raise_if_fatal(e, "OpenAI")
                 last_exc = e
                 logger.warning(
                     f"  ⚠ OpenAI call failed "
@@ -871,6 +902,7 @@ class T1Extractor:
                     pass
                 return (response.text or "").strip(), self._gemini_truncated(response)
             except Exception as e:
+                _raise_if_fatal(e, "Gemini")
                 last_exc = e
                 logger.warning(
                     f"  ⚠ Gemini call failed "
@@ -1450,6 +1482,10 @@ class T1Extractor:
                     result = json.loads(repair_json(raw_text))
                 else:
                     raise
+            if not isinstance(result, dict):
+                raise ValueError(
+                    f"응답이 JSON 객체가 아님 ({type(result).__name__}): {raw_text[:120]!r}"
+                )
 
             slide["title"]          = result.get("title", f"Slide {slide['slide_number']}")
             slide["t1"]             = result.get("raw_text", "")
@@ -1461,13 +1497,46 @@ class T1Extractor:
             slide["slide_emphasis"] = self._filter_emphasis(
                 result.get("slide_emphasis", [])
             )
+            slide.pop("t1_extraction_failed", None)
+            slide.pop("t1_extraction_error", None)
 
+        except FatalAPIError:
+            raise
         except Exception as e:
+            slide["t1_extraction_failed"] = True
+            slide["t1_extraction_error"] = f"{type(e).__name__}: {e}"[:500]
             logger.error(
                 f"  ✗ t1 extraction failed for slide {slide['slide_number']}: {e}"
             )
 
         return slide
+
+    _CACHED_FIELDS = ("title", "t1", "t1_structure", "slide_type", "visual_assets", "slide_emphasis")
+
+    @staticmethod
+    def _slide_cache_key(slide: Dict) -> int:
+        return int(slide.get("slide_canonical_number", slide["slide_number"]))
+
+    def _to_cache(self, slide: Dict) -> Dict:
+        entry = {k: slide.get(k) for k in self._CACHED_FIELDS}
+        entry["visual_assets"] = list(slide.get("visual_assets") or [])
+        entry["slide_emphasis"] = list(slide.get("slide_emphasis") or [])
+        entry["slide_type"] = slide.get("slide_type", "text")
+        entry["t1_output_truncated"] = bool(slide.get("t1_output_truncated"))
+        entry["representative_scene_number"] = slide.get(
+            "representative_scene_number", slide.get("scene_number")
+        )
+        return entry
+
+    @staticmethod
+    def _apply_cache(slide: Dict, cached: Dict) -> None:
+        for key in T1Extractor._CACHED_FIELDS:
+            value = cached[key]
+            slide[key] = list(value) if isinstance(value, list) else value
+        if cached.get("t1_output_truncated"):
+            slide["t1_output_truncated"] = True
+        slide.pop("t1_extraction_failed", None)
+        slide.pop("t1_extraction_error", None)
 
     def extract_batch(self, slides: List[Dict]) -> List[Dict]:
         unique_slides = len({s.get("slide_canonical_number", s["slide_number"]) for s in slides})
@@ -1476,6 +1545,8 @@ class T1Extractor:
             f"(unique slides: {unique_slides})..."
         )
 
+        # 성공한 결과만 캐시한다. 실패한 슬라이드를 캐시하면 같은 슬라이드를 다시 방문한
+        # 장면까지 빈 결과가 복사되기 때문.
         cache: Dict[int, Dict] = {}
         for i, slide in enumerate(slides):
             if slide.get("scene_type") == "video":
@@ -1486,17 +1557,10 @@ class T1Extractor:
                 )
                 continue
 
-            cache_key = int(slide.get("slide_canonical_number", slide["slide_number"]))
+            cache_key = self._slide_cache_key(slide)
             if cache_key in cache:
                 cached = cache[cache_key]
-                slide["title"] = cached["title"]
-                slide["t1"] = cached["t1"]
-                slide["t1_structure"] = cached["t1_structure"]
-                slide["slide_type"] = cached["slide_type"]
-                slide["visual_assets"] = list(cached.get("visual_assets", []))
-                slide["slide_emphasis"] = list(cached["slide_emphasis"])
-                if cached.get("t1_output_truncated"):
-                    slide["t1_output_truncated"] = True
+                self._apply_cache(slide, cached)
                 logger.info(
                     f"  [{i+1}/{len(slides)}] Scene {slide['scene_number']} "
                     f"(slide {cache_key}, cached from scene {cached['representative_scene_number']})"
@@ -1504,16 +1568,9 @@ class T1Extractor:
                 continue
 
             self.extract(slide)
-            cache[cache_key] = {
-                "title": slide["title"],
-                "t1": slide["t1"],
-                "t1_structure": slide["t1_structure"],
-                "slide_type": slide.get("slide_type", "text"),
-                "visual_assets": list(slide.get("visual_assets", [])),
-                "slide_emphasis": list(slide.get("slide_emphasis", [])),
-                "t1_output_truncated": bool(slide.get("t1_output_truncated")),
-                "representative_scene_number": slide.get("representative_scene_number", slide.get("scene_number")),
-            }
+            if slide.get("t1_extraction_failed"):
+                continue
+            cache[cache_key] = self._to_cache(slide)
             logger.info(
                 f"  [{i+1}/{len(slides)}] Scene {slide['scene_number']} "
                 f"(slide {cache_key}) "
@@ -1524,7 +1581,28 @@ class T1Extractor:
                 f"slide_emphasis={len(slide.get('slide_emphasis', []))}개"
             )
 
-        logger.info("✓ t1 extraction complete")
+        # 실패한 슬라이드는 끝에서 한 번 더 시도 (일시적인 오류/깨진 응답 대비)
+        failed = [s for s in slides if s.get("t1_extraction_failed")]
+        if failed:
+            logger.warning(f"  ↻ 추출 실패 {len(failed)}개 장면 재시도")
+            for slide in failed:
+                cache_key = self._slide_cache_key(slide)
+                if cache_key in cache:
+                    self._apply_cache(slide, cache[cache_key])
+                    continue
+                self.extract(slide)
+                if not slide.get("t1_extraction_failed"):
+                    cache[cache_key] = self._to_cache(slide)
+
+        still_failed = [s for s in slides if s.get("t1_extraction_failed")]
+        if still_failed:
+            logger.error(
+                f"✗ t1 extraction: {len(still_failed)}/{len(slides)}개 장면 추출 실패 "
+                f"(slide {sorted({self._slide_cache_key(s) for s in still_failed})}) "
+                "— 결과 파일에 t1_extraction_failed=true로 표시됨"
+            )
+        else:
+            logger.info("✓ t1 extraction complete")
         return slides
 
 
@@ -1611,6 +1689,8 @@ class TextualizationPipeline:
                 "processing_time": total_time,
                 "total_scenes":    len(slides),
                 "total_slides":    len({s.get("slide_canonical_number", s["slide_number"]) for s in slides}),
+                "failed_scenes":   [s["slide_id"] for s in slides if s.get("t1_extraction_failed")],
+                "truncated_scenes": [s["slide_id"] for s in slides if s.get("t1_output_truncated")],
             },
             "slide_keyword_report": {
                 "description": "slide_textualized t1 전체에서 추출한 반복 주제 키워드와 전체 등장 횟수",
@@ -1645,6 +1725,9 @@ class TextualizationPipeline:
                     "text_source":         s.get("text_source", "base"),
                     "has_teacher_annotation": s.get("has_teacher_annotation", s.get("has_annot", False)),
                     "text_image_has_annot": s.get("text_image_has_annot", False),
+                    "t1_extraction_failed": bool(s.get("t1_extraction_failed")),
+                    "t1_extraction_error": s.get("t1_extraction_error"),
+                    "t1_output_truncated": bool(s.get("t1_output_truncated")),
                 }
                 for s in slides
             ]
@@ -1668,6 +1751,12 @@ class TextualizationPipeline:
         print(f"  • t1_structure:  {structure_count}개")
         print(f"  • image_only:    {image_only_count}개")
         print(f"  • mixed:         {mixed_count}개")
+        failed_count = len(result["metadata"]["failed_scenes"])
+        truncated_count = len(result["metadata"]["truncated_scenes"])
+        if failed_count:
+            print(f"  ✗ 추출 실패:     {failed_count}개  (metadata.failed_scenes 참고)")
+        if truncated_count:
+            print(f"  ⚠ 출력 잘림:     {truncated_count}개  (metadata.truncated_scenes 참고)")
         print(f"\n📁 생성된 파일:")
         print(f"  • {output_path}")
         print(f"\n⏱️  처리 시간: {total_time:.2f}초")
