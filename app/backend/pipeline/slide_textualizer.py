@@ -131,8 +131,11 @@ structure 추출 규칙:
     예시) "[진행]\\n1단계: 내용\\n2단계: 내용\\n3단계: 내용"
   - 테두리 상자/그룹: "[그룹: 상자 제목 또는 역할] 포함된 항목들"
   - 그림/사진: "[그림] 보이는 대상, 동작, 그림 안의 텍스트"
+    사진/그림이 있으면 반드시 [그림] 항목을 적을 것. 인물 사진이면 보이는 외형/자세/복장/배경을 적을 것.
+    인물의 옷, 주요 사물(제품, 차량 등)의 눈에 띄는 색도 함께 적을 것 (예: "빨간 스포츠카", "검은 정장 차림의 남성")
     인물이나 대상의 이름은 캡션/슬라이드 제목/그림 안 텍스트로 확인될 때만 적고,
     근거를 괄호로 표시할 것 (예: "(캡션 근거)", "(슬라이드 제목 근거)")
+- 목록 경로에 슬라이드 제목은 넣지 말고, 글머리표 기호(•, -, ▪ 등)도 빼고 적을 것
 - 1단계 불릿만 있고 위 구조가 하나도 없으면 빈 문자열
 - slide_type(text/image_only/mixed)과 관계없이 위 규칙을 그대로 적용할 것.
   그림이 함께 있어도 표/목록/화살표/진행 구조를 생략하거나 한 문장으로 줄이지 말 것.
@@ -230,13 +233,21 @@ visual_assets 추출 규칙:
   - 아이콘/그림 요소는 label에 무엇을 그린 것인지 적을 것 (예: "서버 아이콘", "사람 아이콘")
 - 색 규칙:
   - 색 이름은 다음 중에서만 고를 것: red, orange, yellow, green, blue, navy, purple, pink, brown, gray, black, white
-  - 도형/선/글자에 기본값(검정 글자, 흰 배경, 무색)이 아닌 색이 쓰였으면 fill_color/border_color/text_color에 기재
+  - 원/상자/레이어 등 도형 안이 색으로 칠해져 있으면(흰색·투명이 아니면) 반드시 fill_color를 기재할 것.
+    색이 서로 다른 도형이 여러 개면 도형마다 각각 기재할 것 (색이 다르다는 것 자체가 구분 정보다)
+  - 테두리/선/글자는 검정·회색이 아닌 색일 때만 border_color/text_color를 기재
+  - 흰 채움, 검정 글자, 검정 테두리 같은 기본 색은 기재하지 말 것
   - 색이 그룹/상태/단계/대비/중요도 등을 구분하는 데 쓰였으면 각 요소의 color_meaning에 그 의미를 적고,
     같은 색이 여러 요소에 같은 의미로 쓰였으면 color_legend에도 정리할 것
-  - 범례가 그려져 있으면 그대로 color_legend에 옮길 것
+  - 범례가 있으면 color_legend에 {"color": 색, "meaning": 레이블}로 옮길 것.
+    색 견본(점/네모/선) 옆에 레이블이 붙은 것, 레이블 글자 자체가 색으로 구분된 것 모두 범례로 볼 것
   - 순수 장식용 색이면 color_meaning은 생략
 - line_style: 점선/굵은 선 등 선 모양이 실선과 구분되는 의미를 가질 때 기재하고 그 의미는 meaning에 적을 것
 - visual_relations의 source/target에는 visual_elements의 id를 쓸 것
+- 도형이 다른 도형 안에 있거나 서로 겹치면 visual_relations에 반드시 적을 것:
+  포함은 visual_cue "containment", 겹침/교차는 visual_cue "position"으로 하고,
+  무엇이 무엇을 포함하는지/어떻게 겹치는지를 meaning에 적을 것.
+  같은 요소들의 여러 배치(경우1, 경우2…)를 비교하는 그림이면 배치마다 관계를 각각 적을 것
 - 해당 사항이 없는 필드(table, chart, color_legend, parent_id, order, shape, 색, line_style, color_meaning)는
   빈 값으로 채우지 말고 필드 자체를 생략할 것
 
@@ -368,13 +379,21 @@ T1_EXTRACTION_PROMPT_WITH_ANNOT = """
     - 아이콘/그림 요소는 label에 무엇을 그린 것인지 적을 것 (예: "서버 아이콘", "사람 아이콘")
   - 색 규칙:
     - 색 이름은 다음 중에서만 고를 것: red, orange, yellow, green, blue, navy, purple, pink, brown, gray, black, white
-    - 도형/선/글자에 기본값(검정 글자, 흰 배경, 무색)이 아닌 색이 쓰였으면 fill_color/border_color/text_color에 기재
+    - 원/상자/레이어 등 도형 안이 색으로 칠해져 있으면(흰색·투명이 아니면) 반드시 fill_color를 기재할 것.
+      색이 서로 다른 도형이 여러 개면 도형마다 각각 기재할 것 (색이 다르다는 것 자체가 구분 정보다)
+    - 테두리/선/글자는 검정·회색이 아닌 색일 때만 border_color/text_color를 기재
+    - 흰 채움, 검정 글자, 검정 테두리 같은 기본 색은 기재하지 말 것
     - 색이 그룹/상태/단계/대비/중요도 등을 구분하는 데 쓰였으면 각 요소의 color_meaning에 그 의미를 적고,
       같은 색이 여러 요소에 같은 의미로 쓰였으면 color_legend에도 정리할 것
-    - 범례가 그려져 있으면 그대로 color_legend에 옮길 것
+    - 범례가 있으면 color_legend에 {"color": 색, "meaning": 레이블}로 옮길 것.
+      색 견본(점/네모/선) 옆에 레이블이 붙은 것, 레이블 글자 자체가 색으로 구분된 것 모두 범례로 볼 것
     - 순수 장식용 색이면 color_meaning은 생략
   - line_style: 점선/굵은 선 등 선 모양이 실선과 구분되는 의미를 가질 때 기재하고 그 의미는 meaning에 적을 것
   - visual_relations의 source/target에는 visual_elements의 id를 쓸 것
+  - 도형이 다른 도형 안에 있거나 서로 겹치면 visual_relations에 반드시 적을 것:
+    포함은 visual_cue "containment", 겹침/교차는 visual_cue "position"으로 하고,
+    무엇이 무엇을 포함하는지/어떻게 겹치는지를 meaning에 적을 것.
+    같은 요소들의 여러 배치(경우1, 경우2…)를 비교하는 그림이면 배치마다 관계를 각각 적을 것
   - 해당 사항이 없는 필드(table, chart, color_legend, parent_id, order, shape, 색, line_style, color_meaning)는
     빈 값으로 채우지 말고 필드 자체를 생략할 것
 
@@ -1003,6 +1022,12 @@ class T1Extractor:
         "navy": "남색", "purple": "보라", "pink": "분홍", "brown": "갈색", "gray": "회색",
         "black": "검정", "white": "흰색",
     }
+    # 의미 없는 기본 색: 모델이 규칙을 어기고 적어도 정규화 단계에서 버린다
+    _DEFAULT_COLORS = {
+        "fill_color": {"white", "transparent", "none"},
+        "text_color": {"black"},
+        "border_color": {"black"},
+    }
     _ELEMENT_OPTIONAL_STR_FIELDS = (
         "parent_id", "shape", "fill_color", "border_color", "text_color", "line_style", "color_meaning",
     )
@@ -1012,6 +1037,14 @@ class T1Extractor:
         if value is None or isinstance(value, (dict, list)):
             return ""
         return str(value).strip()
+
+    # 셀 안의 글머리표 기호 (하이픈은 범위·음수 표기와 겹쳐서 제외)
+    _BULLET_RE = re.compile(r"(?:^|(?<=\s))[•▪■□▶◦●○·]\s*")
+
+    @classmethod
+    def _clean_cell(cls, value: Any) -> str:
+        text = cls._BULLET_RE.sub("", cls._clean_str(value))
+        return re.sub(r"\s{2,}", " ", text).strip()
 
     @classmethod
     def _color_text(cls, color: str) -> str:
@@ -1055,6 +1088,8 @@ class T1Extractor:
                 value = cls._clean_str(item.get(key))
                 if key in ("shape", "fill_color", "border_color", "text_color", "line_style"):
                     value = value.lower()
+                if value in cls._DEFAULT_COLORS.get(key, ()):
+                    continue
                 if value:
                     entry[key] = value
 
@@ -1131,15 +1166,22 @@ class T1Extractor:
                 if isinstance(row, dict):  # {"열 이름": 값} 형태로 온 경우
                     if not headers:
                         headers = [cls._clean_str(k) for k in row.keys()]
-                    cells = [cls._clean_str(row.get(h)) for h in headers]
+                    cells = [cls._clean_cell(row.get(h)) for h in headers]
                 elif isinstance(row, list):
-                    cells = [cls._clean_str(c) for c in row]
+                    cells = [cls._clean_cell(c) for c in row]
                 else:
                     continue
                 if any(cells):
                     rows.append(cells)
         if not rows and not any(headers):
             return None
+        # 모델이 행 이름 열(첫 열)을 headers에서 빠뜨리는 경우 보정:
+        # 행의 과반이 headers보다 셀이 정확히 1개 많으면 첫 열을 이름 없는 행 이름 열로 본다.
+        # (보정하지 않으면 셀 값이 한 칸씩 밀려 엉뚱한 열 이름에 붙는다)
+        if headers and rows:
+            plus_one = sum(1 for r in rows if len(r) == len(headers) + 1)
+            if plus_one * 2 > len(rows):
+                headers = [""] + headers
         return {"headers": headers, "rows": rows}
 
     @staticmethod
@@ -1150,7 +1192,7 @@ class T1Extractor:
         headers = table.get("headers") or []
         lines = []
         if any(headers):
-            lines.append("[표 열] " + " | ".join(h for h in headers))
+            lines.append("[표 열] " + " | ".join(h for h in headers if h))
         for row in table.get("rows") or []:
             parts = []
             for i, cell in enumerate(row):
