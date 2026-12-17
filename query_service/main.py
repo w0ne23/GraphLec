@@ -60,6 +60,7 @@ from .answer_review import check_uncited, review_answer, shown_sources
 from .lecture_focus import focus_instruction, lecture_focus_mode
 from . import comparison_plan as paired
 from . import reviewed_retrieval as reviewed
+from . import query_paths
 app = FastAPI(title="GraphLEC Query Service", version="0.3.0")
 
 app.add_middleware(
@@ -3069,7 +3070,7 @@ def _execute_query(req, question, plan, audit):
     else:
         retrieved_chunks = _structural_rows_to_retrieved_chunks(stem, raw_rows)
         try:
-            lance_root = default_lance_root()
+            lance_root = query_paths.index("lancedb") or default_lance_root()
             if lance_root.exists() and allowed_ids:
                 df = lance_search(
                     stem=stem,

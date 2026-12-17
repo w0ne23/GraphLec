@@ -10,6 +10,7 @@ import tempfile
 import unicodedata
 
 from .ink_position import comparison_axis
+from . import query_paths
 from .mark_lookup import mark_types
 from .numbered_slide_retrieval import requested_slide_numbers
 from .temporal_retrieval import requested_time_seconds
@@ -28,10 +29,10 @@ def fingerprint(data):
 
 
 def _once(group, key, build):
-    """The review desk forks one worker per level. Lock only this exact input."""
+    """Lock only the identical input across concurrent levels and processes."""
     import fcntl
     default = Path(__file__).resolve().parents[1] / "outputs" / ".query-plans"
-    root = Path(os.getenv("GRAPHLEC_PLAN_DIR") or default) / VERSION / group
+    root = (query_paths.lecture("plans") or Path(os.getenv("GRAPHLEC_PLAN_DIR") or default)) / VERSION / group
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = root / (key + ".json")
     with path.with_suffix(".lock").open("a") as lock:

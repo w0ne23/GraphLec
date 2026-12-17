@@ -1,5 +1,6 @@
-"""Local GraphLec evaluation mode: one build queue, four isolated query workers."""
+"""Local GraphLec evaluation mode: serial builds and independent parallel questions."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 import json
 import os
@@ -9,19 +10,22 @@ import shutil
 import signal
 import sys
 import time
+import traceback
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from pipeline import evaluation as pipeline
 from pipeline.evaluation import LEVELS, read, save
 
 ROOT = Path(__file__).resolve().parents[3]
 STORE = Path(os.getenv("GRAPHLEC_EVAL_STORAGE", ROOT / "local_storage/evaluation")).resolve()
 MAX_BYTES = 8 * 1024**3
+MAX_QUESTIONS = 100
 
 
 def folder_for(lecture):
@@ -37,26 +41,33 @@ def worker_env():
     return env
 
 
-async def worker(folder, level=None, question=None):
+async def worker(folder):
     args = [sys.executable, "-u", "-m", "pipeline.evaluation", str(folder)]
-    if level:
-        args.extend(["--ask", level])
-    with (folder / ("query.log" if level else "build.log")).open("ab") as log:
+    with (folder / "build.log").open("ab") as log:
         proc = await asyncio.create_subprocess_exec(
             *args, cwd=ROOT, env=worker_env(), start_new_session=True,
-            stdin=asyncio.subprocess.PIPE if level else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE if level else log, stderr=log)
+            stdin=asyncio.subprocess.DEVNULL, stdout=log, stderr=log)
         try:
-            output, _ = await asyncio.wait_for(
-                proc.communicate(question.encode() if level else None), timeout=360 if level else None)
-        except (TimeoutError, asyncio.CancelledError):
+            await proc.wait()
+        except asyncio.CancelledError:
             with suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGTERM)
             await proc.wait()
             raise
     if proc.returncode:
         raise RuntimeError(f"Worker exited with status {proc.returncode}")
-    return output
+
+
+def run_query(folder, level, question, index):
+    try:
+        result = pipeline.ask(folder, level, question)
+        if index is not None:
+            result = {"index": index, "level": level, "data": result}
+        return json.dumps(result, ensure_ascii=False, allow_nan=False).encode()
+    except Exception:
+        with (folder / "query.log").open("a", encoding="utf-8") as log:
+            log.write(f"{level} {traceback.format_exc()}\n")
+        raise
 
 
 def fail(folder):
@@ -84,7 +95,10 @@ async def build_loop(queue):
 async def lifespan(app):
     STORE.mkdir(parents=True, exist_ok=True)
     app.state.builds = asyncio.Queue()
-    app.state.queries = asyncio.Semaphore(4)
+    pipeline.configure()
+    # Threads are created on demand; one full batch can run without a per-level queue.
+    app.state.queries = ThreadPoolExecutor(max_workers=MAX_QUESTIONS * len(LEVELS),
+                                           thread_name_prefix="evaluation")
     for path in sorted(STORE.glob("ev-*/job.json")):
         job = read(path)
         status = job["status"]
@@ -100,6 +114,7 @@ async def lifespan(app):
     try:
         yield
     finally:
+        app.state.queries.shutdown(wait=False, cancel_futures=True)
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
@@ -126,6 +141,18 @@ async def validate_video(path):
 
 class Question(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
+
+
+class Batch(BaseModel):
+    questions: list[Question] = Field(min_length=1, max_length=MAX_QUESTIONS)
+
+
+def ready_folder(lecture):
+    folder = folder_for(lecture)
+    job = read(folder / "job.json")
+    if job["status"] != "ready" or set(job["levels"]) != set(LEVELS):
+        raise HTTPException(409, "네 단계의 그래프가 아직 준비되지 않았습니다.")
+    return folder
 
 
 def create_app():
@@ -188,20 +215,47 @@ def create_app():
     async def video(lecture: str):
         return FileResponse(folder_for(lecture) / (lecture + ".mp4"), media_type="video/mp4")
 
+    async def query(folder, level, question, index=None):
+        loop = asyncio.get_running_loop()
+        try:
+            result = loop.run_in_executor(app.state.queries, run_query, folder, level, question, index)
+            return await asyncio.wait_for(result, 360)
+        except Exception as exc:
+            raise HTTPException(503, "질의에 실패했습니다. DB 연결과 모델 설정을 확인해 주세요.") from exc
+
     @app.post("/api/evaluation/{lecture}/ask/{level}")
     async def ask(lecture: str, level: str, body: Question):
-        folder = folder_for(lecture)
         if level not in LEVELS or not body.question.strip():
             raise HTTPException(422, "단계와 질문을 확인해 주세요.")
-        job = read(folder / "job.json")
-        if job["status"] != "ready" or set(job["levels"]) != set(LEVELS):
-            raise HTTPException(409, "네 단계의 그래프가 아직 준비되지 않았습니다.")
-        async with app.state.queries:
-            try:
-                result = await worker(folder, level, body.question.strip())
-            except (TimeoutError, RuntimeError) as exc:
-                raise HTTPException(503, "질의에 실패했습니다. DB 연결과 모델 설정을 확인해 주세요.") from exc
+        result = await query(ready_folder(lecture), level, body.question.strip())
         return Response(content=result, media_type="application/json")
+
+    @app.post("/api/evaluation/{lecture}/batch")
+    async def batch(lecture: str, body: Batch):
+        folder = ready_folder(lecture)
+        texts = [item.question.strip() for item in body.questions]
+        if not all(texts):
+            raise HTTPException(422, "빈 질문이 있습니다.")
+
+        async def answer(index, level):
+            try:
+                return await query(folder, level, texts[index], index) + b'\n'
+            except HTTPException as exc:
+                return json.dumps({"index": index, "level": level, "error": exc.detail}).encode() + b'\n'
+
+        async def stream():
+            pending = [asyncio.create_task(answer(i, lv))
+                       for i in range(len(texts)) for lv in LEVELS]
+            try:
+                for done in asyncio.as_completed(pending):
+                    yield await done
+            finally:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        return StreamingResponse(stream(), media_type="application/x-ndjson",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
     assets = Path(os.getenv("GRAPHLEC_EVAL_WEB", ROOT / "app/frontend/dist-evaluation"))
     if assets.is_dir():

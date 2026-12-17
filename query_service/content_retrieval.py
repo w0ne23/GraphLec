@@ -36,7 +36,7 @@ from .linked_evidence import retrieve_linked_bundles, ink_sources_for_referents
 from .mark_lookup import find_marks, mark_types, target_terms
 from .numbered_slide_retrieval import requested_slide_numbers, run_numbered_slide_queries
 from . import comparison_plan as paired
-from . import concept_vectors
+from . import concept_vectors, query_paths
 from . import direct_speech
 from .evidence_window import excerpt
 from .occurrence_ranking import (enrich_segment_rows, prefer_repeated_indices, unique_repeat_indices,
@@ -1954,7 +1954,7 @@ def run_enhanced_content_pipeline(
     strict_l: list[EvidenceItem] = []
     soft_l: list[EvidenceItem] = []
     if lance_mode != "off":
-        lance_root = default_lance_root()
+        lance_root = query_paths.index("lancedb") or default_lance_root()
         top1 = int(lim.get("lance_pass1_top_k", 40))
         top2 = int(lim.get("lance_pass2_top_k", 24))
         min_strict = int(lim.get("min_strict_lance", 4))

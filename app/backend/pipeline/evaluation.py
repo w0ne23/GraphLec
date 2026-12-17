@@ -1,4 +1,4 @@
-"""GraphLec evaluation worker. Run builds and individual questions in isolated processes."""
+"""GraphLec evaluation: isolated builds and request-scoped query inputs."""
 import argparse
 import asyncio
 from contextlib import redirect_stdout
@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from tempfile import NamedTemporaryFile
 
@@ -76,13 +77,32 @@ def prepare(root, report):
 
 
 def profiles_for(root):
-    manifest = read(root / "levels/manifest.json")
+    payload = (root / "levels/manifest.json").read_bytes()
+    manifest = json.loads(payload)
     profiles = manifest["profiles"]
-    if (manifest.get("review_only") or manifest.get("withheld_print") or set(profiles) != set(LEVELS)
+    if (set(profiles) != set(LEVELS)
             or profiles["L3"]["concept_sha256"] != profiles["L4"]["concept_sha256"]):
         raise ValueError("Incomplete comparison inputs")
+    # Imported indexes retain their original Neo4j and LanceDB keys. Bind the
+    # public id to the exact manifest instead of rewriting evidence ids.
+    job = read(root / "job.json") if (root / "job.json").is_file() else {}
+    prefix = root.name
+    restricted = bool(manifest.get("review_only") or manifest.get("withheld_print"))
+    if "import_sha256" in job:
+        digest = hashlib.sha256(payload).hexdigest()
+        prefix = profiles["L1"]["stem"].removesuffix("-L1")
+        if (job["import_sha256"] != digest or job["id"] != root.name
+                or root.name != "ev-" + digest[:32]
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,119}", prefix)
+                or prefix.startswith("ev-") or job.get("review_only") is not restricted):
+            raise ValueError("Wrong imported comparison bundle")
+        if restricted and (not manifest.get("review_only") or not manifest.get("withheld_print")
+                           or not job["title"].startswith("[검토용")):
+            raise ValueError("Review copies must be labelled separately")
+    elif restricted or job.get("review_only"):
+        raise ValueError("Incomplete comparison inputs")
     for lv, profile in profiles.items():
-        if profile["stem"] != f"{root.name}-{lv}" or profile["structure"] != (lv == "L4"):
+        if profile["stem"] != f"{prefix}-{lv}" or profile["structure"] != (lv == "L4"):
             raise ValueError("Mismatched lecture or level")
     return profiles
 
@@ -151,7 +171,7 @@ def verify_indexes(folder, profile):
 def build(root):
     from .evidence_profiles import index_profile
     state = read(root / "job.json")
-    checking = state["status"] == "checking"
+    checking = state["status"] == "checking" or "import_sha256" in state
 
     def report(stage):
         state.update(stage=stage, status="checking" if checking else "running")
@@ -182,21 +202,19 @@ def build(root):
                 info = install(session, folder, profile)
             state["levels"][lv] = dict(info, indexed=sum(chunks.values()))
             save(root / "job.json", state)
-    state.update(stage="비교 준비 완료", status="ready")
+    stage = "검토 전용" if state.get("review_only") else "비교 준비 완료"
+    state.update(stage=stage, status="ready")
     save(root / "job.json", state)
 
 
 def ask(root, lv, question):
     profile = profiles_for(root)[lv]
-    folder = root / "levels" / lv
-    os.environ.update(GRAPHLEC_LANCE_ROOT=str(folder / "lancedb"),
-                      GRAPHLEC_GRAPHRAG_ROOT=str(folder / "graphrag"),
-                      GRAPHLEC_PLAN_DIR=str(root / "plans"))
-    from query_service import main
+    from query_service import main, query_paths
     with driver() as db, db.session(default_access_mode="READ") as session:
         verify(session, profile)
     req = main.InternalQueryRequest(stem=profile["stem"], question=question)
-    response = asyncio.run(main.internal_query(req)).model_dump(mode="json")
+    with query_paths.for_level(root / "levels" / lv):
+        response = asyncio.run(main.internal_query(req)).model_dump(mode="json")
     if any(c.get("stem") not in (None, "", profile["stem"]) for c in response["retrieved_chunks"]):
         raise ValueError("Wrong lecture in query result")
     audit = response["evidence_metadata"]["search_audit"]

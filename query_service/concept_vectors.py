@@ -10,6 +10,7 @@ from pathlib import Path
 import lancedb
 import numpy as np
 
+from . import query_paths
 from .neo4j_content_queries import vector_entity_rows
 
 
@@ -82,7 +83,7 @@ def _index(stem: str, lance_root: Path, model: str, *, session=None) -> Path | N
             return shared
 
     # Other deployments can mount several per-stem GraphRAG workspaces.
-    root = os.getenv("GRAPHLEC_GRAPHRAG_ROOT")
+    root = query_paths.index("graphrag") or os.getenv("GRAPHLEC_GRAPHRAG_ROOT")
     if root and stem and stem not in {".", ".."} and Path(stem).name == stem:
         path = Path(root) / stem / "output/lancedb"
         if (path / "entity_description.lance").is_dir():

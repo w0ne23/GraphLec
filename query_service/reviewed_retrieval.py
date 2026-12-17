@@ -8,6 +8,7 @@ import unicodedata
 from collections import Counter
 from pathlib import Path
 
+from . import query_paths
 from .reviewed_context import AUTO_METHOD, REVIEW_METHOD, screen_refs, motion_meaning
 
 
@@ -157,7 +158,7 @@ def asset_path(video, sha):
     if not DIGEST.fullmatch(video) or not DIGEST.fullmatch(sha):
         raise ValueError("Invalid frame fingerprint")
     root = (
-        os.getenv("GRAPHLEC_REVIEWED_FRAME_ROOT")
+        query_paths.lecture("frames") or os.getenv("GRAPHLEC_REVIEWED_FRAME_ROOT")
         or Path(__file__).resolve().parents[1] / "outputs" / "reviewed-screen-assets"
     )
     return Path(root) / video / (sha + ".jpg")

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { CheckCircle2, Circle, FileVideo2, LoaderCircle, Network, RefreshCw, Send, Upload, X } from 'lucide-react'
+import { CheckCircle2, ChevronLeft, ChevronRight, Circle, FileVideo2, LoaderCircle, Network, RefreshCw, Send, Upload, X } from 'lucide-react'
 import { LevelResult } from './LectureComparePage'
 import '../styles/evaluation.css'
 
@@ -7,7 +7,7 @@ const levels = ['L1', 'L2', 'L3', 'L4']
 const api = '/api/evaluation'
 const building = job => ['queued', 'running', 'checking'].includes(job?.status)
 
-async function request(path = '', body) {
+async function request(path = '', body, stream = false) {
   const file = body instanceof File
   const response = await fetch(api + path, body === undefined ? { cache: 'no-store' } : {
     method: 'POST',
@@ -18,34 +18,93 @@ async function request(path = '', body) {
     const error = await response.json().catch(() => null)
     throw new Error(typeof error?.detail === 'string' ? error.detail : '처리하지 못했습니다. 다시 시도해 주세요.')
   }
-  return response.json()
+  return stream ? response.body : response.json()
 }
 
-function Comparison({ job }) {
+async function readBatch(body, receive) {
+  const reader = body.pipeThrough(new TextDecoderStream()).getReader()
+  let pending = ''
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      const lines = (pending + value).split('\n')
+      pending = lines.pop()
+      for (const line of lines) if (line.trim()) receive(JSON.parse(line))
+    }
+    if (pending.trim()) receive(JSON.parse(pending))
+  } finally {
+    reader.releaseLock()
+  }
+}
+
+const completed = row => levels.filter(level => row.results[level].status !== 'pending').length
+
+function Comparison({ job, history, setHistory }) {
   const video = useRef(null)
   const [draft, setDraft] = useState('')
-  const [question, setQuestion] = useState('')
-  const [results, setResults] = useState({})
+  const [multi, setMulti] = useState(false)
+  const [active, setActive] = useState(0)
+  const questions = multi ? draft.split(/\r?\n/).map(s => s.trim()).filter(Boolean) : [draft.trim()].filter(Boolean)
+  const invalid = questions.length > 100 || questions.some(text => text.length > 2000)
+  const selected = history[active]
+  const results = selected?.results || {}
   const ready = job?.status === 'ready'
-  const busy = Object.values(results).some(r => r.status === 'pending')
   const videoUrl = job ? api + '/' + job.id + '/video' : ''
 
-  async function answer(level, text) {
-    setResults(prev => ({ ...prev, [level]: { status: 'pending' } }))
+  function update(fn) {
+    setHistory(prev => ({ ...prev, [job.id]: fn(prev[job.id] || []) }))
+  }
+
+  function setResult(index, level, result) {
+    update(rows => {
+      const row = rows[index]
+      const next = rows.slice()
+      next[index] = { ...row, results: { ...row.results, [level]: result } }
+      return next
+    })
+  }
+
+  function finish(index, level, data, error) {
+    const message = error || (!data?.answer?.trim() && '답변이 비어 있습니다.')
+    setResult(index, level, message ? { status: 'error', message } : { status: 'ready', data })
+  }
+
+  async function retry(level) {
+    setResult(active, level, { status: 'pending' })
     try {
-      const data = await request('/' + job.id + '/ask/' + level, { question: text })
-      setResults(prev => ({ ...prev, [level]: { status: 'ready', data } }))
+      const data = await request('/' + job.id + '/ask/' + level, { question: selected.text })
+      finish(active, level, data)
     } catch (error) {
-      setResults(prev => ({ ...prev, [level]: { status: 'error', message: error.message } }))
+      finish(active, level, null, error.message)
     }
   }
 
-  function submit(event) {
+  async function submit(event) {
     event.preventDefault()
-    if (!ready || busy || !draft.trim()) return
-    const text = draft.trim()
-    setQuestion(text)
-    levels.forEach(level => answer(level, text))
+    if (!ready || invalid || !questions.length) return
+    const start = history.length
+    const rows = questions.map(text => ({
+      text, results: Object.fromEntries(levels.map(l => [l, { status: 'pending' }])),
+    }))
+    update(prev => [...prev, ...rows])
+    setActive(start)
+    setDraft('')
+    const missing = rows.map(() => new Set(levels))
+    let error = '응답이 도착하기 전에 연결이 끊겼습니다.'
+    try {
+      const stream = await request('/' + job.id + '/batch', {
+        questions: questions.map(question => ({ question })),
+      }, true)
+      await readBatch(stream, item => {
+        if (!missing[item.index]?.delete(item.level)) return
+        finish(start + item.index, item.level, item.data, item.error)
+      })
+    } catch (err) {
+      error = err.message
+    } finally {
+      missing.forEach((remaining, i) => remaining.forEach(l => finish(start + i, l, null, error)))
+    }
   }
 
   function seek(_, seconds) {
@@ -74,17 +133,31 @@ function Comparison({ job }) {
       </div>}
     </aside>
     <section className="ev-answers">
+      <div className="ev-row ev-mode">
+        <label><input type="checkbox" checked={multi} onChange={e => setMulti(e.target.checked)} /> 여러 질문 · 한 줄에 한 문항</label>
+        {history.length > 0 && <span aria-live="polite">처리 {history.reduce((n, row) => n + completed(row), 0)} / {history.length * 4}건</span>}
+      </div>
       <form onSubmit={submit}>
-        <textarea aria-label="비교 질문" rows={2} maxLength={2000} value={draft}
+        <textarea aria-label="비교 질문" rows={multi ? 5 : 2} value={draft}
           onChange={event => setDraft(event.target.value)} placeholder="강의 내용에 대해 질문하세요" />
-        <button className="ev-primary" disabled={!ready || busy || !draft.trim()}>
-          {busy ? <LoaderCircle className="ev-spin" size={17} /> : <Send size={17} />} {busy ? '질의 중' : '질문 보내기'}
+        <button className="ev-primary" disabled={!ready || invalid || !questions.length}>
+          <Send size={17} /> {multi ? questions.length + '문항 보내기' : '질문 보내기'}
         </button>
       </form>
-      {question && <p className="ev-submitted">{question}</p>}
+      {invalid && <p role="alert">한 번에 최대 100문항, 문항당 2,000자까지 가능합니다.</p>}
+      {history.length > 1 && <div className="ev-row ev-nav">
+        <button aria-label="이전 질문" disabled={!active} onClick={() => setActive(active - 1)}><ChevronLeft size={18} /></button>
+        <select aria-label="질문 선택" value={active} onChange={e => setActive(Number(e.target.value))}>
+          {history.map((row, i) => <option key={i} value={i}>
+            {i + 1}. [{completed(row)}/4{levels.some(l => row.results[l].status === 'error') ? ' · 오류' : ''}] {row.text}
+          </option>)}
+        </select>
+        <button aria-label="다음 질문" disabled={active >= history.length - 1} onClick={() => setActive(active + 1)}><ChevronRight size={18} /></button>
+      </div>}
+      {selected && <p className="ev-submitted">{selected.text}</p>}
       <div className="lc-grid">
-        {levels.map(level => <LevelResult key={level} evaluation level={level} result={results[level]}
-          videoUrl={videoUrl} onSelect={seek} onRetry={() => answer(level, question)}
+        {levels.map(level => <LevelResult key={active + level} evaluation level={level} result={results[level]}
+          videoUrl={videoUrl} onSelect={seek} onRetry={() => retry(level)}
           status={<span className="ev-result-state">{
             results[level]?.status === 'ready' ? '응답 완료' : results[level]?.status === 'error' ? '오류' :
             results[level]?.status === 'pending' ? '답변 생성 중' : ready ? '질문 대기' : job?.levels[level] ? '구축 완료' : '준비 전'
@@ -96,6 +169,7 @@ function Comparison({ job }) {
 
 export default function EvaluationPage() {
   const [jobs, setJobs] = useState([])
+  const [historyByJob, setHistoryByJob] = useState({})
   const [selected, setSelected] = useState(() => location.hash.slice(1))
   const [file, setFile] = useState(null)
   const [working, setWorking] = useState(false)
@@ -176,7 +250,8 @@ export default function EvaluationPage() {
           <button onClick={() => start(true)} disabled={working}><RefreshCw size={15} /> 다시 시도</button></>
           : <><LoaderCircle size={18} className="ev-spin" />{job.stage}</>}
       </div>}
-      <Comparison key={job?.id || 'empty'} job={job} />
+      <Comparison key={job?.id || 'empty'} job={job}
+        history={historyByJob[job?.id] || []} setHistory={setHistoryByJob} />
     </div>
     <dialog ref={modal} onClose={() => { setFile(null); setError('') }} onCancel={e => { if (working) e.preventDefault() }}>
       <div className="ev-row"><h2>강의 분석</h2><button aria-label="닫기" disabled={working} onClick={() => modal.current.close()}><X size={18} /></button></div>

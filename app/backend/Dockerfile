@@ -46,7 +46,7 @@ COPY app/backend/pipeline/ ./app/backend/pipeline/
 COPY app/backend/app/ ./app/backend/app/
 COPY query_service/ ./query_service/
 COPY --from=evaluation-web /web/dist-evaluation ./app/frontend/dist-evaluation/
-ENV GRAPHLEC_EVALUATION_MODE=1
+ENV GRAPHLEC_EVALUATION_MODE=1 PYTHONPATH=/app:/app/app/backend
 CMD ["uvicorn", "app.main:app", "--app-dir", "app/backend", "--host", "0.0.0.0", "--port", "8780"]
 
 # 코드 레이어
